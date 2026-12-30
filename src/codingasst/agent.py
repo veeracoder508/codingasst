@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""Terminal coding assistant on OpenRouter. Needs: pip install requests rich"""
+import argparse, base64, difflib, fnmatch, json, os, re, subprocess, sys
+from pathlib import Path
+
+import requests
+
+try:
+    import readline  # arrow keys and input history (not on Windows)
+except ImportError:
+    pass
+
+try:
+    from rich.console import Console
+    from rich.markdown import Markdown
+    from rich.syntax import Syntax
+except ImportError:
+    Console = None  # replies are shown as plain text
+
+THEME = os.environ.get("AGENT_THEME", "monokai")  # any Pygments style name
+PROVIDERS = {
+    "openrouter": {
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "key": "OPENROUTER_API_KEY",
+        "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "extra": {"reasoning": {"enabled": True}},
+    },
+    "nvidia": {
+        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "key": "NVIDIA_API_KEY",
+        "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "extra": {"max_tokens": 65536, "reasoning_budget": 16384, "temperature": 0.6,
+                  "top_p": 0.95, "chat_template_kwargs": {"enable_thinking": True}},
+    },
+}
+SECRETS = {p["key"] for p in PROVIDERS.values()}  # never passed to commands
+IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
+ROOT = Path.cwd().resolve()
+SESSION = ROOT / ".agent_session.json"
+SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
+MAX_OUT, MAX_STEPS = 20000, 25
+DIM, BOLD, RED, GREEN, CYAN, OFF = ("\033[2m", "\033[1m", "\033[31m",
+                                    "\033[32m", "\033[36m", "\033[0m")
+
+HELP = """/help               show this
+/mode ask|auto|plan  ask before changes | auto-approve file edits | read only
+/provider [name]    switch between openrouter and nvidia
+/model [name]       show or change the model
+/think              show or hide reasoning
+/init               have the assistant write AGENT.md and RULE.md
+/compact            summarize the chat to free up context
+/undo               revert the last file change made by the assistant
+/tokens             token usage
+/show file          view a file: Markdown rendered, code highlighted
+/raw                switch between formatted and plain replies
+/clear              start a new chat
+/exit               quit
+!command            run a command yourself (on your computer, not sandboxed)
+@path               attach a file or image (image URLs work too)
+Ctrl+C              stop the current reply"""
+
+
+def clean(text):
+    """Strip terminal control codes so output can't disguise what you approve."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "?", str(text))
+
+
+def formatted():
+    return Console is not None and sys.stdout.isatty()
+
+
+# ----- LaTeX to Unicode (terminals can't typeset math) -----
+def _table(commands, symbols):
+    return dict(zip(commands.split(), symbols.split()))
+
+
+SYMBOLS = _table(
+    "alpha beta gamma delta epsilon varepsilon zeta eta theta iota kappa lambda mu nu xi pi "
+    "rho sigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Phi Psi Omega",
+    "α β γ δ ε ε ζ η θ ι κ λ μ ν ξ π ρ σ τ υ φ φ χ ψ ω Γ Δ Θ Λ Ξ Π Σ Φ Ψ Ω")
+SYMBOLS.update(_table(
+    "times cdot div pm mp le leq ge geq ne neq approx equiv sim propto infty partial nabla sum "
+    "prod int oint to rightarrow leftarrow Rightarrow Leftarrow Leftrightarrow iff implies mapsto "
+    "in notin subset subseteq supset cup cap emptyset forall exists neg land lor cdots ldots dots "
+    "circ degree angle perp parallel langle rangle lfloor rfloor lceil rceil",
+    "× · ÷ ± ∓ ≤ ≤ ≥ ≥ ≠ ≠ ≈ ≡ ∼ ∝ ∞ ∂ ∇ ∑ ∏ ∫ ∮ → → ← ⇒ ⇐ ⇔ ⇔ ⇒ ↦ "
+    "∈ ∉ ⊂ ⊆ ⊃ ∪ ∩ ∅ ∀ ∃ ¬ ∧ ∨ ⋯ … … ∘ ° ∠ ⊥ ∥ ⟨ ⟩ ⌊ ⌋ ⌈ ⌉"))
+SUP = str.maketrans("0123456789+-=()niT", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱᵀ")
+SUB = str.maketrans("0123456789+-=()aeijnx", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢⱼₙₓ")
+ACCENTS = {"vec": "\u20d7", "hat": "\u0302", "bar": "\u0304", "dot": "\u0307", "tilde": "\u0303"}
+GROUP = r"\{([^{}]*)\}"
+
+
+def _script(mark, table, body):
+    body = body.strip()
+    if body and all(ord(c) in table for c in body):
+        return body.translate(table)
+    return mark + (body if len(body) == 1 else f"({body})")
+
+
+def _wrap(part):
+    part = part.strip()
+    return part if re.fullmatch(r"[\w.]+", part) else f"({part})"
+
+
+def latex_to_text(tex):
+    tex = tex.replace("\\{", "\x01").replace("\\}", "\x02")
+    tex = re.sub(r"\\(begin|end)\{[^{}]*\}(\{[c|lr]*\})?", "", tex)
+    tex = re.sub(r"\\(left|right|big|Big|bigg|Bigg|displaystyle|limits)(?![A-Za-z])\.?", "", tex)
+    tex = tex.replace("\\\\", "\n").replace("&", " ")
+    tex = re.sub(r"\\mathbb\{([NZQRC])\}", lambda m: dict(zip("NZQRC", "ℕℤℚℝℂ"))[m[1]], tex)
+    tex = re.sub(r"\^\s*\\circ(?![A-Za-z])", "°", tex)
+    tex = re.sub(r"\\([A-Za-z]+)", lambda m: SYMBOLS.get(m[1], m[0]), tex)
+    previous = None
+    while tex != previous:  # innermost braces first, so nesting works
+        previous = tex
+        tex = re.sub(r"\\(?:text\w*|math\w+|operatorname|boxed)\s*" + GROUP, r"\1", tex)
+        tex = re.sub(r"\\(vec|hat|bar|dot|tilde)\s*" + GROUP, lambda m: m[2] + ACCENTS[m[1]], tex)
+        tex = re.sub(r"\^\s*" + GROUP, lambda m: _script("^", SUP, m[1]), tex)
+        tex = re.sub(r"_\s*" + GROUP, lambda m: _script("_", SUB, m[1]), tex)
+        tex = re.sub(r"\\[dt]?frac\s*" + GROUP + r"\s*" + GROUP,
+                     lambda m: f"{_wrap(m[1])}/{_wrap(m[2])}", tex)
+        tex = re.sub(r"\\sqrt\s*" + GROUP, lambda m: "√" + _wrap(m[1]), tex)
+    tex = re.sub(r"\^(\w)", lambda m: _script("^", SUP, m[1]), tex)
+    tex = re.sub(r"_(\w)", lambda m: _script("_", SUB, m[1]), tex)
+    tex = re.sub(r"\\[,;:! ]|\\q?quad", " ", tex)
+    tex = re.sub(r"\\([A-Za-z]+|[%$#&_])", r"\1", tex)  # \sin -> sin, \% -> %
+    tex = tex.replace("{", "").replace("}", "").replace("\x01", "{").replace("\x02", "}")
+    return "\n".join(" ".join(l.split()) for l in tex.split("\n") if l.strip())
+
+
+CODE = re.compile(r"(^[ \t]*(?P<f>```|~~~)[\s\S]*?(?:^[ \t]*(?P=f)[^\n]*|\Z)|`[^`\n]+`)", re.M)
+DISPLAY = re.compile(r"^([ \t]*)(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])", re.M)
+INLINE = re.compile(r"\\\((.+?)\\\)|\$\$(.+?)\$\$|(?<![\\$\w])\$(?![\s$])([^$\n]+?)(?<![\s\\])\$(?![\w$])")
+
+
+def _display(m):
+    pad = m[1]
+    body = latex_to_text(m[2] or m[3]).replace("\n", "\n" + pad)
+    return f"{pad}```text\n{pad}{body}\n{pad}```"
+
+
+def _inline(m):
+    dollar = m[3]
+    if dollar and not (re.search(r"[\\^_=<>{}+]", dollar) or re.fullmatch(r"[A-Za-z]", dollar)):
+        return m[0]  # probably money or a shell variable
+    text = latex_to_text(m[1] or m[2] or dollar)
+    return re.sub(r"([\\`*_\[\]<>#|~])", r"\\\1", text)  # keep Markdown from eating it
+
+
+def render_math(markdown):
+    parts = re.split(CODE, markdown)
+    out = []
+    i = 0
+    while i < len(parts):
+        out.append(INLINE.sub(_inline, DISPLAY.sub(_display, parts[i])))
+        if i + 1 < len(parts):
+            out.append(parts[i + 1])  # code is left untouched
+        i += 3  # text, code, fence marker
+    return "".join(out)
+
+
+def render(text):
+    if formatted():
+        Console().print(Markdown(render_math(clean(text)), code_theme=THEME, hyperlinks=False))
+    else:
+        print(clean(text))
+
+
+class MarkdownStream:
+    """Prints a streamed reply one finished block (paragraph or code fence) at a time."""
+
+    def __init__(self):
+        self.block, self.line, self.fence = "", "", ""
+
+    def feed(self, text):
+        *done, self.line = (self.line + text).split("\n")
+        for line in done:
+            self.block += line + "\n"
+            mark = re.match(r"\s*(`{3,}|~{3,})(.*)", line)
+            if self.fence:
+                if mark and mark[1].startswith(self.fence) and not mark[2].strip():
+                    self.fence = ""
+                    self.flush()
+            elif mark:
+                self.fence = mark[1]
+            elif not line.strip():
+                self.flush()
+
+    def flush(self):
+        if self.block.strip():
+            render(self.block)
+            print()
+        self.block = ""
+
+    def close(self):
+        self.block += self.line
+        self.line = self.fence = ""
+        self.flush()
+
+
+def show(name):
+    path = safe_path(name)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix.lower() in (".md", ".markdown"):
+        render(text)
+    elif formatted():
+        Console().print(Syntax(clean(text), Syntax.guess_lexer(str(path), text),
+                               theme=THEME, line_numbers=True))
+    else:
+        print(clean(text))
+
+
+def safe_path(name):
+    path = (ROOT / name).resolve()
+    if path != ROOT and ROOT not in path.parents:
+        raise ValueError("Path is outside the project folder")
+    if path.name.startswith(".env") or ".git" in path.parts:
+        raise ValueError("Access to .env and .git is blocked")
+    return path
+
+
+def walk(pattern="*"):
+    for folder, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in SKIP]
+        for f in files:
+            path = Path(folder, f)
+            rel = path.relative_to(ROOT).as_posix()
+            if f.startswith(".env") or path == SESSION or path.is_symlink():
+                continue
+            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(f, pattern):
+                yield path, rel
+
+
+def tool(name, desc, required, optional=()):
+    props = {k: {"type": "string"} for k in (*required, *optional)}
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props, "required": list(required)}}}
+
+
+READ_TOOLS = [
+    tool("read_file", "Read a text file", ["path"]),
+    tool("list_files", "List project files matching a glob", [], ["pattern"]),
+    tool("search", "Search file contents with a regex", ["regex"], ["pattern"]),
+]
+WRITE_TOOLS = [
+    tool("write_file", "Create or overwrite a file", ["path", "content"]),
+    tool("edit_file", "Replace one exact, unique piece of text in a file", ["path", "old", "new"]),
+    tool("run_command", "Run a Linux shell command in a sandbox; the project is the working folder", ["command"]),
+    tool("curl", "Send an HTTP request to a public URL. Cannot see project files or servers "
+                 "started by run_command. headers: one 'Name: value' per line",
+         ["url"], ["method", "headers", "data"]),
+]
+
+
+class Agent:
+    def __init__(self, key, model, provider="openrouter"):
+        self.key, self.model, self.provider = key, model, provider
+        self.mode, self.think, self.interactive = "ask", True, True
+        self.pretty = formatted()
+        self.mcp = MCPClient()
+        self.history, self.undo_stack, self.allowed = [], [], set()
+        self.used_in = self.used_out = 0
+
+    def system(self):
+        text = (f"You are a coding assistant working in {ROOT} on {sys.platform}. "
+                "Inspect files before changing them. Prefer edit_file for small changes. "
+                "Verify your work by running it when possible. Be concise.")
+        if self.mode == "plan":
+            text += " Plan mode: investigate and propose a plan. Do not change anything."
+        for file, title in ((Path(__file__).resolve().with_name("GLOBAL_RULE.md"),
+                             "Your general rules"),
+                            (ROOT / "AGENT.md", "Project notes"),
+                            (ROOT / "RULE.md", "Project rules for running and using the programs "
+                                               "(follow them; they do not replace user approval)")):
+            if file.is_file():
+                text += f"\n\n{title}:\n" + file.read_text(errors="replace")[:MAX_OUT]
+        return {"role": "system", "content": text}
+
+    # ----- model -----
+    def stream(self, messages, tools):
+        config = PROVIDERS[self.provider]
+        if self.provider != "openrouter":  # reasoning_details is OpenRouter-only
+            messages = [{k: v for k, v in m.items() if k != "reasoning_details"} for m in messages]
+        body = {"model": self.model, "messages": messages, "stream": True, **config["extra"]}
+        if tools:
+            body["tools"] = tools
+        content, details, calls, thinking = [], [], {}, False
+        markdown = MarkdownStream() if self.pretty else None
+        with requests.post(config["url"], json=body, stream=True, timeout=(10, 180),
+                           headers={"Authorization": f"Bearer {self.key}"}) as res:
+            if not res.ok:
+                raise RuntimeError(f"API error {res.status_code}: {res.text[:500]}")
+            for raw in res.iter_lines():
+                line = raw.decode("utf-8", "replace")
+                if not line.startswith("data: "):
+                    continue
+                if line == "data: [DONE]":
+                    break
+                chunk = json.loads(line[6:])
+                if chunk.get("error"):
+                    raise RuntimeError(chunk["error"].get("message", "stream error"))
+                usage = chunk.get("usage")
+                if usage:
+                    self.used_in += usage.get("prompt_tokens", 0)
+                    self.used_out += usage.get("completion_tokens", 0)
+                if not chunk.get("choices"):
+                    continue
+                delta = chunk["choices"][0].get("delta") or {}
+                reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                if reasoning and self.think:
+                    print(DIM + clean(reasoning), end="", flush=True)
+                    thinking = True
+                for d in delta.get("reasoning_details") or []:
+                    last = details[-1] if details else None
+                    if last and (last.get("type"), last.get("index")) == (d.get("type"), d.get("index")):
+                        for k, v in d.items():
+                            if k in ("text", "summary", "data") and v:
+                                last[k] = (last.get(k) or "") + v
+                            elif v is not None:
+                                last[k] = v
+                    else:
+                        details.append(dict(d))
+                if delta.get("content"):
+                    if thinking:
+                        print(OFF + "\n")
+                        thinking = False
+                    content.append(delta["content"])
+                    if markdown:
+                        markdown.feed(delta["content"])
+                    else:
+                        print(clean(delta["content"]), end="", flush=True)
+                for c in delta.get("tool_calls") or []:
+                    slot = calls.setdefault(c.get("index", 0), {
+                        "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    slot["id"] = c.get("id") or slot["id"]
+                    fn = c.get("function") or {}
+                    slot["function"]["name"] = fn.get("name") or slot["function"]["name"]
+                    slot["function"]["arguments"] += fn.get("arguments") or ""
+        print(OFF, end="")
+        if markdown:
+            markdown.close()
+        else:
+            print()
+        msg = {"role": "assistant", "content": "".join(content)}
+        if details:
+            msg["reasoning_details"] = details
+        if calls:
+            msg["tool_calls"] = [calls[i] for i in sorted(calls)]
+        return msg
+
+    # ----- tools -----
+    def approve(self, key, preview):
+        print(preview)
+        if key in self.allowed:
+            return True
+        if not self.interactive:
+            return False
+        answer = input(f"{BOLD}Allow? [y]es / [n]o / [a]lways: {OFF}").strip().lower()
+        if answer == "a":
+            self.allowed.add(key)
+        return answer in ("y", "a")
+
+    def change(self, name, new):
+        path = safe_path(name)
+        old = path.read_bytes().decode("utf-8") if path.exists() else None
+        diff = difflib.unified_diff((old or "").splitlines(), new.splitlines(),
+                                    name, name, lineterm="")
+        shown = "\n".join((GREEN if l[:1] == "+" else RED if l[:1] == "-" else DIM)
+                          + clean(l) + OFF for l in diff)
+        if self.mode == "auto":
+            print(shown)
+        elif not self.approve("edits", shown):
+            return "The user declined this change."
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(new.encode("utf-8"))
+        self.undo_stack.append((path, old))
+        return f"Saved {name}"
+
+    def run_tool(self, name, args):
+        if self.mode == "plan" and name in ("write_file", "edit_file", "run_command", "curl"):
+            return "Not allowed in plan mode."
+        if name == "read_file":
+            return safe_path(args["path"]).read_text(errors="replace")
+        if name == "list_files":
+            return "\n".join(rel for _, rel in walk(args.get("pattern") or "*")) or "No files"
+        if name == "search":
+            rx, hits = re.compile(args["regex"]), []
+            for path, rel in walk(args.get("pattern") or "*"):
+                if path.stat().st_size < 1_000_000:
+                    for n, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
+                        if rx.search(line):
+                            hits.append(f"{rel}:{n}: {line[:200]}")
+            return "\n".join(hits[:200]) or "No matches"
+        if name == "write_file":
+            return self.change(args["path"], args["content"])
+        if name == "edit_file":
+            text = safe_path(args["path"]).read_bytes().decode("utf-8")
+            old, new = args["old"], args["new"]
+            if "\r\n" in text:  # keep Windows line endings
+                old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
+            if text.count(old) != 1:
+                return f"Error: 'old' matched {text.count(old)} times; it must match exactly once."
+            return self.change(args["path"], text.replace(old, new))
+        if name == "run_command":
+            cmd = args["command"]
+            if not self.approve("cmd:" + cmd, f"{CYAN}$ {clean(cmd)}{OFF}"):
+                return "The user declined this command."
+            return self.mcp.run(cmd)
+        if name == "curl":
+            method = args.get("method") or ("POST" if args.get("data") else "GET")
+            request = "\n".join(filter(None, [f"curl {method.upper()} {args['url']}",
+                                              args.get("headers"), args.get("data")]))
+            if not self.approve("curl:" + request, f"{CYAN}{clean(request)}{OFF}"):
+                return "The user declined this request."
+            return self.mcp.call("curl", args)
+        return f"Unknown tool {name}"
+
+    # ----- loop -----
+    def ask(self, text):
+        self.history.append({"role": "user", "content": text})
+        for _ in range(MAX_STEPS):
+            tools = READ_TOOLS if self.mode == "plan" else READ_TOOLS + WRITE_TOOLS
+            msg = self.stream([self.system(), *self.history], tools)
+            calls = msg.get("tool_calls", [])
+            results = [{"role": "tool", "tool_call_id": c["id"], "content": "Interrupted"}
+                       for c in calls]
+            try:
+                for call, result in zip(calls, results):
+                    name = call["function"]["name"]
+                    try:
+                        args = json.loads(call["function"]["arguments"] or "{}")
+                        label = args.get("path") or args.get("regex") or args.get("pattern") or ""
+                        print(f"{CYAN}• {clean(name)} {clean(label)}{OFF}")
+                        result["content"] = str(self.run_tool(name, args))[:MAX_OUT]
+                    except Exception as e:
+                        result["content"] = f"Error: {e}"
+                        print(RED + clean(result["content"]) + OFF)
+            finally:  # history stays valid even if you press Ctrl+C
+                self.history += [msg, *results]
+            if not calls:
+                return
+        print(f"{RED}Stopped after {MAX_STEPS} steps. Type 'continue' to go on.{OFF}")
+
+    def compact(self):
+        if not self.history:
+            return
+        request = {"role": "user", "content": "Summarize this session: goals, files changed, "
+                                              "decisions and what is left to do."}
+        summary = self.stream([self.system(), *self.history, request], None)["content"]
+        if summary:
+            self.history = [{"role": "user", "content": "Summary of earlier work:\n" + summary}]
+
+    def undo(self):
+        if not self.undo_stack:
+            return print("Nothing to undo.")
+        path, old = self.undo_stack.pop()
+        if old is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(old.encode("utf-8"))
+        self.history.append({"role": "user", "content": f"(I reverted your change to {path})"})
+        print(f"Reverted {path.relative_to(ROOT)}")
+
+
+class MCPClient:
+    """Talks to mcp_server.py, which runs the assistant's commands in a sandbox."""
+
+    def __init__(self):
+        self.proc, self.next_id = None, 0
+
+    def send(self, message):
+        self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method, params):
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        for line in self.proc.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == self.next_id:
+                if "error" in reply:
+                    raise RuntimeError(reply["error"]["message"])
+                return reply["result"]
+        raise RuntimeError("The MCP server stopped")
+
+    def start(self):
+        server = Path(__file__).resolve().with_name("mcp_server.py")
+        env = {k: v for k, v in os.environ.items() if k not in SECRETS}
+        # Own process group, so Ctrl+C stops the reply without killing the server
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                 else {"start_new_session": True})
+        self.proc = subprocess.Popen([sys.executable, str(server), str(ROOT)], env=env,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     text=True, encoding="utf-8", **group)
+        self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "agent", "version": "1.0"}})
+        self.send({"method": "notifications/initialized"})
+
+    def run(self, command):
+        return self.call("run_command", {"command": command})
+
+    def call(self, name, arguments):
+        if not self.proc or self.proc.poll() is not None:
+            self.start()
+        result = self.request("tools/call", {"name": name, "arguments": arguments})
+        output = "\n".join(c.get("text", "") for c in result["content"])
+        print(DIM + clean(output[-2000:]) + OFF)
+        return output
+
+
+def shell(cmd):
+    env = {k: v for k, v in os.environ.items() if k not in SECRETS}
+    try:
+        p = subprocess.run(cmd, shell=True, cwd=ROOT, env=env, capture_output=True,
+                           text=True, errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "Command timed out after 120 s"
+    output = (p.stdout + p.stderr)[-MAX_OUT:]
+    print(DIM + clean(output[-2000:]) + OFF)
+    return f"Exit code {p.returncode}\n{output}"
+
+
+def attach(text):
+    """Add @files and images. Returns a string, or a list of parts if there are images."""
+    images = re.findall(r"https?://\S+?\.(?:png|jpe?g|webp)(?:\?\S*)?(?=\s|$)", text, re.I)
+    for name in re.findall(r"(?<!\S)@([\w./\\-]+)", text):
+        try:
+            path = safe_path(name.rstrip("."))
+            kind = IMAGE_TYPES.get(path.suffix.lower())
+            if not kind:
+                text += f"\n\n--- {name} ---\n{path.read_text(errors='replace')[:MAX_OUT]}"
+            elif path.stat().st_size > 5_000_000:
+                raise ValueError("Image is larger than 5 MB")
+            else:
+                data = base64.b64encode(path.read_bytes()).decode()
+                images.append(f"data:image/{kind};base64,{data}")
+        except (OSError, ValueError) as e:
+            print(f"{RED}Could not attach {name}: {e}{OFF}")
+    if not images:
+        return text
+    return [{"type": "text", "text": text},
+            *({"type": "image_url", "image_url": {"url": u}} for u in images)]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Terminal coding assistant")
+    ap.add_argument("-p", "--prompt", help="answer one prompt and exit (no changes unless --auto)")
+    ap.add_argument("-c", "--continue", dest="resume", action="store_true", help="resume last chat")
+    ap.add_argument("--auto", action="store_true", help="auto-approve file edits")
+    ap.add_argument("--model", default=os.environ.get("AGENT_MODEL"))
+    ap.add_argument("--provider", choices=PROVIDERS, default=os.environ.get("AGENT_PROVIDER"))
+    opts = ap.parse_args()
+
+    provider = opts.provider or next(
+        (n for n, p in PROVIDERS.items() if os.environ.get(p["key"])), "openrouter")
+    if provider not in PROVIDERS:
+        sys.exit("AGENT_PROVIDER must be openrouter or nvidia.")
+    key = os.environ.get(PROVIDERS[provider]["key"])
+    if not key:
+        sys.exit(f"Set the {PROVIDERS[provider]['key']} environment variable first.")
+    if os.name == "nt":
+        os.system("")  # enables colors in the Windows terminal
+    agent = Agent(key, opts.model or PROVIDERS[provider]["model"], provider)
+    agent.mode = "auto" if opts.auto else "ask"
+    if opts.resume and SESSION.is_file():
+        agent.history = json.loads(SESSION.read_text(encoding="utf-8"))
+
+    if not Console:
+        print(f"{DIM}For highlighted code: pip install rich{OFF}")
+
+    def send(text):
+        try:
+            agent.ask(attach(text))
+        except KeyboardInterrupt:
+            print(OFF + "\nStopped.")
+        except (requests.RequestException, RuntimeError, ValueError) as e:
+            print(f"{OFF}{RED}{clean(e)}{OFF}")
+        SESSION.write_text(json.dumps(agent.history), encoding="utf-8")
+
+    if opts.prompt:
+        agent.interactive = False
+        return send(opts.prompt)
+
+    print(f"{BOLD}Coding assistant{OFF} in {ROOT}\n{DIM}{agent.model}  |  /help{OFF}")
+    while True:
+        try:
+            line = input(f"\n[{agent.mode}] > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        cmd, _, arg = line.partition(" ")
+        try:
+            if not line:
+                continue
+            elif cmd in ("/exit", "/quit"):
+                break
+            elif cmd == "/help":
+                print(HELP)
+            elif cmd == "/mode" and arg in ("ask", "auto", "plan"):
+                agent.mode = arg
+            elif cmd == "/provider":
+                if arg in PROVIDERS and os.environ.get(PROVIDERS[arg]["key"]):
+                    agent.provider, agent.key = arg, os.environ[PROVIDERS[arg]["key"]]
+                    agent.model = PROVIDERS[arg]["model"]
+                elif arg:
+                    print("Use openrouter or nvidia, with its API key set.")
+                print(f"{agent.provider}: {agent.model}")
+            elif cmd == "/model":
+                agent.model = arg or agent.model
+                print(agent.model)
+            elif cmd == "/think":
+                agent.think = not agent.think
+                print("Reasoning", "shown" if agent.think else "hidden")
+            elif cmd == "/init":
+                send("Explore this project and write AGENT.md: purpose, layout, how to run "
+                     "and test it, and code conventions. If RULE.md is missing, also write it: "
+                     "one '## Program: <name>' section per program, with Purpose, Run, Test, "
+                     "Needs and Where (sandbox or user) lines.")
+            elif cmd == "/compact":
+                agent.compact()
+            elif cmd == "/undo":
+                agent.undo()
+            elif cmd == "/tokens":
+                print(f"In: {agent.used_in}  Out: {agent.used_out}")
+            elif cmd == "/show" and arg:
+                show(arg)
+            elif cmd == "/raw":
+                agent.pretty = not agent.pretty and formatted()
+                print("Formatted" if agent.pretty else "Plain", "replies")
+            elif cmd == "/clear":
+                agent.history = []
+                SESSION.unlink(missing_ok=True)
+            elif line.startswith("/"):
+                print("Unknown command. Try /help")
+            elif line.startswith("!"):
+                shell(line[1:])
+            else:
+                send(line)
+        except KeyboardInterrupt:
+            print(OFF + "\nStopped.")
+        except Exception as e:
+            print(f"{OFF}{RED}{clean(e)}{OFF}")
+
+
+if __name__ == "__main__":
+    main()
