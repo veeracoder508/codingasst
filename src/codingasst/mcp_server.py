@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""MCP server (stdio) with two tools, run_command and curl, sandboxed in Docker.
+"""MCP server (stdio): run_command and curl, sandboxed in Docker, plus ssh.
+
+ssh is NOT sandboxed: it reaches only the hosts listed in AGENT_SSH_HOSTS.
 
 Usage: python mcp_server.py /path/to/project
 Only the project folder is visible to commands. Without Docker, nothing runs.
@@ -17,6 +19,7 @@ ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 IMAGE = os.environ.get("AGENT_IMAGE", "python:3.12-slim")
 CURL_IMAGE = os.environ.get("AGENT_CURL_IMAGE", "curlimages/curl")
 TIMEOUT, MAX_OUT = 120, 20000
+SSH_HOSTS = [h for h in os.environ.get("AGENT_SSH_HOSTS", "").split(",") if h]
 SKIP = {"node_modules", ".venv", "venv"}
 
 TOOL = {
@@ -35,6 +38,28 @@ CURL_TOOL = {
                                    "headers": {"type": "string"}, "data": {"type": "string"}},
                     "required": ["url"]},
 }
+
+
+SSH_TOOL = {
+    "name": "ssh",
+    "description": "Run a command on one of the user's allowed SSH hosts.",
+    "inputSchema": {"type": "object",
+                    "properties": {"host": {"type": "string"}, "command": {"type": "string"}},
+                    "required": ["host", "command"]},
+}
+
+
+def ssh(arguments):
+    """Return (text, is_error)."""
+    host, command = arguments.get("host"), arguments.get("command")
+    if not isinstance(command, str) or not command:
+        raise ValueError("ssh needs a command")
+    if host not in SSH_HOSTS or host.startswith("-"):
+        return f"Refused: {host!r} is not an allowed SSH host.", True
+    args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no",
+            "-o", "ClearAllForwardings=yes", "--", host, command]
+    return execute("", args)
 
 
 def docker_args(name, command):
@@ -102,9 +127,10 @@ def execute(name, args, keep_start=False):
                            encoding="utf-8", errors="replace", timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL)
     except FileNotFoundError:
-        return "Docker is not installed, so the command was not run.", True
+        return f"{args[0]} is not installed, so the command was not run.", True
     except subprocess.TimeoutExpired:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        if args[0] == "docker":
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         return f"Command timed out after {TIMEOUT} s", True
     output = p.stdout + p.stderr
     output = output[:MAX_OUT] if keep_start else output[-MAX_OUT:]
@@ -118,11 +144,13 @@ def handle(method, params):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [TOOL, CURL_TOOL]}
+        return {"tools": [TOOL, CURL_TOOL] + ([SSH_TOOL] if SSH_HOSTS else [])}
     if method == "tools/call":
         arguments = params.get("arguments") or {}
         if params.get("name") == "curl":
             text, failed = curl(arguments)
+        elif params.get("name") == "ssh":
+            text, failed = ssh(arguments)
         elif params.get("name") == "run_command" and isinstance(arguments.get("command"), str):
             text, failed = run(arguments["command"])
         else:

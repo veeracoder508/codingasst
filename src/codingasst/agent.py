@@ -33,6 +33,8 @@ PROVIDERS = {
                   "top_p": 0.95, "chat_template_kwargs": {"enable_thinking": True}},
     },
 }
+KIMI = "moonshotai/kimi-k3.1-pro"
+ALIASES = {"kimi": KIMI, "nemotron": PROVIDERS["nvidia"]["model"]}
 SECRETS = {p["key"] for p in PROVIDERS.values()}  # never passed to commands
 IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
 ROOT = Path.cwd().resolve()
@@ -45,7 +47,9 @@ DIM, BOLD, RED, GREEN, CYAN, OFF = ("\033[2m", "\033[1m", "\033[31m",
 HELP = """/help               show this
 /mode ask|auto|plan  ask before changes | auto-approve file edits | read only
 /provider [name]    switch between openrouter and nvidia
-/model [name]       show or change the model
+/model [name]       change model: kimi, nemotron (both NVIDIA) or a full ID
+/effort LEVEL       Kimi reasoning: low, medium, high or max
+/ssh [add|remove H] list or change the hosts the assistant may SSH into
 /think              show or hide reasoning
 /init               have the assistant write AGENT.md and RULE.md
 /compact            summarize the chat to free up context
@@ -260,6 +264,8 @@ class Agent:
         self.mode, self.think, self.interactive = "ask", True, True
         self.pretty = formatted()
         self.mcp = MCPClient()
+        self.effort = "low"
+        self.ssh_hosts = []
         self.history, self.undo_stack, self.allowed = [], [], set()
         self.used_in = self.used_out = 0
 
@@ -283,10 +289,16 @@ class Agent:
         config = PROVIDERS[self.provider]
         if self.provider != "openrouter":  # reasoning_details is OpenRouter-only
             messages = [{k: v for k, v in m.items() if k != "reasoning_details"} for m in messages]
-        body = {"model": self.model, "messages": messages, "stream": True, **config["extra"]}
+        extra = config["extra"]
+        if self.model == KIMI:
+            extra = {"max_tokens": 16384, "seed": 0, "reasoning_effort": self.effort}
+        else:  # only Kimi gets its earlier reasoning back
+            messages = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+        body = {"model": self.model, "messages": messages, "stream": True, **extra}
         if tools:
             body["tools"] = tools
         content, details, calls, thinking = [], [], {}, False
+        kept = []
         markdown = MarkdownStream() if self.pretty else None
         with requests.post(config["url"], json=body, stream=True, timeout=(10, 180),
                            headers={"Authorization": f"Bearer {self.key}"}) as res:
@@ -309,6 +321,7 @@ class Agent:
                     continue
                 delta = chunk["choices"][0].get("delta") or {}
                 reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                kept.append(delta.get("reasoning_content") or "")
                 if reasoning and self.think:
                     print(DIM + clean(reasoning), end="", flush=True)
                     thinking = True
@@ -346,6 +359,8 @@ class Agent:
         msg = {"role": "assistant", "content": "".join(content)}
         if details:
             msg["reasoning_details"] = details
+        if self.model == KIMI and any(kept):
+            msg["reasoning_content"] = "".join(kept)
         if calls:
             msg["tool_calls"] = [calls[i] for i in sorted(calls)]
         return msg
@@ -379,7 +394,7 @@ class Agent:
         return f"Saved {name}"
 
     def run_tool(self, name, args):
-        if self.mode == "plan" and name in ("write_file", "edit_file", "run_command", "curl"):
+        if self.mode == "plan" and name in ("write_file", "edit_file", "run_command", "curl", "ssh"):
             return "Not allowed in plan mode."
         if name == "read_file":
             return safe_path(args["path"]).read_text(errors="replace")
@@ -415,6 +430,14 @@ class Agent:
             if not self.approve("curl:" + request, f"{CYAN}{clean(request)}{OFF}"):
                 return "The user declined this request."
             return self.mcp.call("curl", args)
+        if name == "ssh":
+            host, cmd = args["host"], args["command"]
+            if host not in self.ssh_hosts:
+                return "That host is not allowed. The user can add it with /ssh add."
+            if not self.approve(f"ssh:{host}:{cmd}",
+                                f"{RED}REMOTE {clean(host)}{OFF} {CYAN}$ {clean(cmd)}{OFF}"):
+                return "The user declined this command."
+            return self.mcp.call("ssh", args)
         return f"Unknown tool {name}"
 
     # ----- loop -----
@@ -422,6 +445,9 @@ class Agent:
         self.history.append({"role": "user", "content": text})
         for _ in range(MAX_STEPS):
             tools = READ_TOOLS if self.mode == "plan" else READ_TOOLS + WRITE_TOOLS
+            if self.ssh_hosts and self.mode != "plan":
+                tools = tools + [tool("ssh", "Run a command on a remote host. Allowed hosts: "
+                                      + ", ".join(self.ssh_hosts), ["host", "command"])]
             msg = self.stream([self.system(), *self.history], tools)
             calls = msg.get("tool_calls", [])
             results = [{"role": "tool", "tool_call_id": c["id"], "content": "Interrupted"}
@@ -498,6 +524,11 @@ class MCPClient:
                                     "clientInfo": {"name": "agent", "version": "1.0"}})
         self.send({"method": "notifications/initialized"})
 
+    def stop(self):
+        if self.proc:
+            self.proc.kill()
+            self.proc = None
+
     def run(self, command):
         return self.call("run_command", {"command": command})
 
@@ -549,10 +580,15 @@ def main():
     ap.add_argument("-p", "--prompt", help="answer one prompt and exit (no changes unless --auto)")
     ap.add_argument("-c", "--continue", dest="resume", action="store_true", help="resume last chat")
     ap.add_argument("--auto", action="store_true", help="auto-approve file edits")
+    ap.add_argument("--ssh", action="append", default=[], metavar="HOST",
+                    help="allow SSH to this host (repeatable)")
     ap.add_argument("--model", default=os.environ.get("AGENT_MODEL"))
     ap.add_argument("--provider", choices=PROVIDERS, default=os.environ.get("AGENT_PROVIDER"))
     opts = ap.parse_args()
 
+    opts.model = ALIASES.get(opts.model, opts.model)
+    if opts.model == KIMI:
+        opts.provider = "nvidia"
     provider = opts.provider or next(
         (n for n, p in PROVIDERS.items() if os.environ.get(p["key"])), "openrouter")
     if provider not in PROVIDERS:
@@ -564,6 +600,17 @@ def main():
         os.system("")  # enables colors in the Windows terminal
     agent = Agent(key, opts.model or PROVIDERS[provider]["model"], provider)
     agent.mode = "auto" if opts.auto else "ask"
+
+    def set_hosts(hosts):
+        valid = [h for h in dict.fromkeys(hosts)
+                 if re.fullmatch(r"(?:[\w.-]+@)?\w[\w.:-]*", h)]
+        for h in set(hosts) - set(valid):
+            print(f"{RED}Invalid SSH host: {clean(h)}{OFF}")
+        agent.ssh_hosts = valid
+        os.environ["AGENT_SSH_HOSTS"] = ",".join(valid)
+        agent.mcp.stop()  # restarts with the new list on next use
+
+    set_hosts(opts.ssh + [h for h in os.environ.get("AGENT_SSH_HOSTS", "").split(",") if h])
     if opts.resume and SESSION.is_file():
         agent.history = json.loads(SESSION.read_text(encoding="utf-8"))
 
@@ -607,8 +654,25 @@ def main():
                     print("Use openrouter or nvidia, with its API key set.")
                 print(f"{agent.provider}: {agent.model}")
             elif cmd == "/model":
-                agent.model = arg or agent.model
+                name = ALIASES.get(arg, arg)
+                if arg in ALIASES or name == KIMI:
+                    if not os.environ.get("NVIDIA_API_KEY"):
+                        print("Set NVIDIA_API_KEY first.")
+                        continue
+                    agent.provider, agent.key = "nvidia", os.environ["NVIDIA_API_KEY"]
+                agent.model = name or agent.model
                 print(agent.model)
+            elif cmd == "/effort":
+                if arg in ("low", "medium", "high", "max"):
+                    agent.effort = arg
+                print("Kimi reasoning effort:", agent.effort)
+            elif cmd == "/ssh":
+                action, _, host = arg.partition(" ")
+                if action == "add" and host:
+                    set_hosts(agent.ssh_hosts + [host.strip()])
+                elif action == "remove":
+                    set_hosts([h for h in agent.ssh_hosts if h != host.strip()])
+                print("Allowed SSH hosts:", ", ".join(agent.ssh_hosts) or "none")
             elif cmd == "/think":
                 agent.think = not agent.think
                 print("Reasoning", "shown" if agent.think else "hidden")
