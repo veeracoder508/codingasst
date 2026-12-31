@@ -249,34 +249,31 @@ def banner(agent):
 
     console = Console()
     logo_lines = [
-        (" ▝▜▄      ▗█▀▀▜▙ ▗█▀▀█▙ █▀▀█▖ ▝█▛ █▖ █▛  ▗█▀▀▜▙ ▗█▀▀▜▙ ▗█▀▀▜▙ ▀▀█▀▀", "#4796e3"),
-        ("   ▝▜▄    █▌     █▌  █▌ █  █▌  █▌ █▜▖█▌  █▌  █▌ ▝▀█▄   ▝▀█▄    █▌ ", "#6b86da"),
-        ("  ▗▟▀     ▜▙ ▝█▛ █▌  █▌ █  █▌  █▌ █▌▝██  █▀▀▀█▌ ▗▄▄█▌  ▗▄▄█▌   █▌ ", "#9a72bb"),
-        (" ▝▀        ▀▀▀▀▘  ▀▀▀▀▘ ▀▀▀▀▘ ▝▀▀ ▀▀  ▀  ▀▀  ▀▀ ▀▀▀▀▘  ▀▀▀▀▘   ▀▀ ", "#c3677f"),
+        (" ▝▜▄   ", "#4796e3", "▗█▀▀▜▙ ▗█▀▀█▙ █▀▀█▖ ▝█▛ █▖ █▛  ▗█▀▀▜▙ ▗█▀▀▜▙ ▗█▀▀▜▙ ▀▀█▀▀"),
+        ("   ▝▜▄ ", "#847ace", "█▌     █▌  █▌ █  █▌  █▌ █▜▖█▌  █▌  █▌ ▝▀█▄   ▝▀█▄    █▌ "),
+        ("  ▗▟▀  ", "#a96db0", "▜▙ ▝█▛ █▌  █▌ █  █▌  █▌ █▌▝██  █▀▀▀█▌ ▗▄▄█▌  ▗▄▄█▌   █▌ "),
+        (" ▝▀    ", "#c3677f", " ▀▀▀▀▘  ▀▀▀▀▘ ▀▀▀▀▘ ▝▀▀ ▀▀  ▀  ▀▀  ▀▀ ▀▀▀▀▘  ▀▀▀▀▘   ▀▀ "),
     ]
     console.print()
-    for line, color in logo_lines:
-        console.print(line, style=f"bold {color}")
-    console.print(" CODINASST CLI v0.74.1", style="dim")
+    for chevron, color, word in logo_lines:
+        row = Text()
+        row.append(chevron, style=f"bold {color}")
+        row.append(word, style="bold white")
+        console.print(row)
+    console.print("\n CODINASST CLI v0.74.1", style="dim")
 
     meta = Text()
     meta.append("\nTips for getting started:\n", style="bold white")
-    meta.append("  1. Ask questions, edit files, or run shell commands.\n", style="dim")
-    meta.append("  2. Use ", style="dim")
-    meta.append("@path", style="#4796e3")
-    meta.append(" to attach files, ", style="dim")
-    meta.append("!cmd", style="#4796e3")
-    meta.append(" for shell, ", style="dim")
-    meta.append("Shift+Tab", style="#4796e3")
-    meta.append(" for mode, ", style="dim")
-    meta.append("/help", style="#4796e3")
-    meta.append(" for commands.\n", style="dim")
-    meta.append(f"\n  {agent.provider} · {agent.model} · {ROOT}\n", style="dim")
+    meta.append("1. Create AGENT.md / RULE.md files to customize your interactions\n", style="dim")
+    meta.append("2. /help for more information\n", style="dim")
+    meta.append("3. Ask coding questions, edit code or run commands\n", style="dim")
+    meta.append("4. Be specific for the best results\n", style="dim")
+    meta.append(f"\n{agent.provider} · {agent.model} · {ROOT}\n", style="dim")
     console.print(meta)
 
 
 def make_prompt(agent):
-    """Gemini-style bordered input box with command menu, history, and status footer."""
+    """Gemini-style full-width dark gray input bar with command menu, history, and status footer."""
     plain = lambda: input(f"\n{ACCENT}✦ {agent.mode} >{OFF} ")
     try:
         from prompt_toolkit import PromptSession
@@ -336,7 +333,8 @@ def make_prompt(agent):
         key_bindings=keys,
         bottom_toolbar=status,
         style=Style.from_dict({
-            "prompt": "#4796e3 bold",
+            "prompt": "bg:#5a5a5a #c9a0dc bold",
+            "": "bg:#5a5a5a #c9a0dc",
             "bottom-toolbar": "noreverse #8a919e",
             "completion-menu.completion": "bg:#1e1f22 #e6edf3",
             "completion-menu.completion.current": "bg:#4796e3 #ffffff bold",
@@ -346,15 +344,7 @@ def make_prompt(agent):
     )
 
     def fancy():
-        width = min(shutil.get_terminal_size().columns, 100)
-        border = "─" * (width - 2)
-        print(f"{GRAY}╭{border}╮{OFF}")
-        try:
-            text = session.prompt([("class:prompt", "> ")],
-                                  rprompt=[("fg:#555555", "Type your message or @path/to/file")])
-        finally:
-            print(f"{GRAY}╰{border}╯{OFF}")
-        return text
+        return session.prompt([("class:prompt", " > ")])
 
     return fancy
 
