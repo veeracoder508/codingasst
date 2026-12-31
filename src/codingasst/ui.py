@@ -1,4 +1,4 @@
-"""How the terminal assistant looks: colors, Markdown, math, prompt and messages."""
+""" How the terminal assistant looks: colors, Markdown, math, prompt and messages."""
 import os
 import re
 import shutil
@@ -330,11 +330,13 @@ def make_prompt(agent):
         history=FileHistory(str(SESSION.with_name("input_history"))),
         completer=Menu(),
         complete_while_typing=True,
+        reserve_space_for_menu=8,
         key_bindings=keys,
         bottom_toolbar=status,
         style=Style.from_dict({
             "prompt": "bg:#5a5a5a #c9a0dc bold",
-            "": "bg:#5a5a5a #c9a0dc",
+            "input-bar": "bg:#5a5a5a #c9a0dc",
+            "": "#c9a0dc",
             "bottom-toolbar": "noreverse #8a919e",
             "completion-menu.completion": "bg:#1e1f22 #e6edf3",
             "completion-menu.completion.current": "bg:#4796e3 #ffffff bold",
@@ -342,6 +344,10 @@ def make_prompt(agent):
             "completion-menu.meta.completion.current": "bg:#4796e3 #e6edf3",
         })
     )
+    # Apply the background style to only the single prompt row
+    for container in session.layout.find_all_windows():
+        if container.content and getattr(container.content, "buffer", None) is session.default_buffer:
+            container.style = "class:input-bar"
 
     def fancy():
         return session.prompt([("class:prompt", " > ")])
