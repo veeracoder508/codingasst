@@ -245,20 +245,19 @@ def banner(agent):
         from rich.console import Console
         from rich.text import Text
     except ImportError:
-        return print(f"✦ Gemini Code | {agent.model} | {ROOT} | /help")
+        return print(f"✦ CODINASST | {agent.model} | {ROOT} | /help")
 
     console = Console()
     logo_lines = [
-        (" ██████╗ ███████╗███╗   ███╗██╗███╗   ██╗██╗", "#4796e3"),
-        ("██╔════╝ ██╔════╝████╗ ████║██║████╗  ██║██║", "#5b8ee0"),
-        ("██║  ███╗█████╗  ██╔████╔██║██║██╔██╗ ██║██║", "#7482d4"),
-        ("██║   ██║██╔══╝  ██║╚██╔╝██║██║██║╚██╗██║██║", "#8d76c8"),
-        ("╚██████╔╝███████╗██║ ╚═╝ ██║██║██║ ╚████║██║", "#ab6ea4"),
-        (" ╚═════╝ ╚══════╝╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝", "#c3677f"),
+        (" ▝▜▄      ▗█▀▀▜▙ ▗█▀▀█▙ █▀▀█▖ ▝█▛ █▖ █▛  ▗█▀▀▜▙ ▗█▀▀▜▙ ▗█▀▀▜▙ ▀▀█▀▀", "#4796e3"),
+        ("   ▝▜▄    █▌     █▌  █▌ █  █▌  █▌ █▜▖█▌  █▌  █▌ ▝▀█▄   ▝▀█▄    █▌ ", "#6b86da"),
+        ("  ▗▟▀     ▜▙ ▝█▛ █▌  █▌ █  █▌  █▌ █▌▝██  █▀▀▀█▌ ▗▄▄█▌  ▗▄▄█▌   █▌ ", "#9a72bb"),
+        (" ▝▀        ▀▀▀▀▘  ▀▀▀▀▘ ▀▀▀▀▘ ▝▀▀ ▀▀  ▀  ▀▀  ▀▀ ▀▀▀▀▘  ▀▀▀▀▘   ▀▀ ", "#c3677f"),
     ]
     console.print()
     for line, color in logo_lines:
         console.print(line, style=f"bold {color}")
+    console.print(" CODINASST CLI v0.74.1", style="dim")
 
     meta = Text()
     meta.append("\nTips for getting started:\n", style="bold white")
