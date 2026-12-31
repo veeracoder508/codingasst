@@ -21,6 +21,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import uuid
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -28,6 +29,8 @@ from datetime import datetime
 from pathlib import Path
 
 import requests
+
+import plugins
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 IMAGE = os.environ.get("AGENT_IMAGE", "python:3.12-slim")
@@ -296,13 +299,15 @@ def docker_args(name, command):
     # Git hooks run on your computer later, so .git is read-only
     if (ROOT / ".git").is_dir():
         args += ["-v", f"{ROOT / '.git'}:/workspace/.git:ro"]
-    # Hide secrets
+    # Hide secrets behind an empty file (Docker on Windows cannot mount "nul")
+    blank = Path(tempfile.gettempdir(), "agent-empty")
+    blank.write_bytes(b"")
     for folder, dirs, files in os.walk(ROOT):
         dirs[:] = [d for d in dirs if d not in SKIP and d != ".git"]
         for f in files:
             path = Path(folder, f)
-            if f.startswith(".env") and not path.is_symlink():
-                args += ["-v", f"{os.devnull}:/workspace/{path.relative_to(ROOT).as_posix()}:ro"]
+            if f.lower().startswith(".env") and not path.is_symlink():
+                args += ["-v", f"{blank}:/workspace/{path.relative_to(ROOT).as_posix()}:ro"]
     return args + [IMAGE, "sh", "-c", command]
 
 
@@ -365,7 +370,7 @@ def handle(method, params):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [TOOL, CURL_TOOL, TIME_TOOL, SEARCH_TOOL, OPEN_TOOL, ASK_TOOL] + ([SSH_TOOL] if SSH_HOSTS else [])}
+        return {"tools": [TOOL, CURL_TOOL, TIME_TOOL, SEARCH_TOOL, OPEN_TOOL, ASK_TOOL] + plugins.definitions() + ([SSH_TOOL] if SSH_HOSTS else [])}
     if method == "tools/call":
         arguments = params.get("arguments") or {}
         if params.get("name") == "curl":
@@ -378,6 +383,8 @@ def handle(method, params):
             text, failed = open_url(arguments)
         elif params.get("name") == "ask_ai":
             text, failed = ask_ai(arguments)
+        elif params.get("name") in plugins.ALL:
+            text, failed = plugins.call(params["name"], arguments)
         elif params.get("name") == "ssh":
             text, failed = ssh(arguments)
         elif params.get("name") == "run_command" and isinstance(arguments.get("command"), str):
