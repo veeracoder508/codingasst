@@ -3,7 +3,7 @@ name = "codingasst"
 version = "0.1.1"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.15"
+requires-python = ">=3.13"
 dependencies = ["requests", "rich"]
 
 [build-system]
