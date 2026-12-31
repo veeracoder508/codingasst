@@ -23,6 +23,13 @@ THEME = os.environ.get("AGENT_THEME", "monokai")  # any Pygments style name
 DIM, BOLD, RED, GREEN, CYAN, OFF = ("\033[2m", "\033[1m", "\033[31m",
                                     "\033[32m", "\033[36m", "\033[0m")
 
+# Gemini CLI Palette (Blue -> Purple -> Pink gradient accents)
+BLUE = "\033[38;2;71;150;227m"       # #4796e3
+PURPLE = "\033[38;2;132;122;206m"    # #847ace
+PINK = "\033[38;2;195;103;127m"      # #c3677f
+GRAY = "\033[38;2;138;145;158m"      # #8a919e
+ACCENT = BLUE
+
 
 HELP = """/help               show this
 /mode ask|auto|plan  ask before changes | auto-approve file edits | read only
@@ -211,9 +218,6 @@ def show(name):
 
 
 # ----- interface -----
-ACCENT = "\033[38;2;45;212;191m"
-
-
 COMMANDS = {
     "/help": "show all commands", "/mode": "ask, auto or plan", "/model": "change model",
     "/provider": "openrouter or nvidia", "/effort": "Kimi reasoning effort", "/ask": "quick Gemini answer",
@@ -236,22 +240,45 @@ def preview(text, lines=5):
 
 
 def banner(agent):
+    """Display the Gemini Code CLI inspired ASCII banner and tips."""
     try:
         from rich.console import Console
-        from rich.panel import Panel
         from rich.text import Text
     except ImportError:
-        return print(f"codingasst | {agent.model} | {ROOT} | /help")
-    body = Text()
-    body.append("codingasst", style="bold #2dd4bf")
-    body.append(f"\n{agent.provider} · {agent.model}\n{ROOT}\n\n", style="dim")
-    body.append("/ commands   @ files   ! shell   Shift+Tab mode   Ctrl+C stop")
-    Console().print(Panel(body, border_style="#2dd4bf", expand=False, padding=(0, 2)))
+        return print(f"✦ Gemini Code | {agent.model} | {ROOT} | /help")
+
+    console = Console()
+    logo_lines = [
+        (" ██████╗ ███████╗███╗   ███╗██╗███╗   ██╗██╗", "#4796e3"),
+        ("██╔════╝ ██╔════╝████╗ ████║██║████╗  ██║██║", "#5b8ee0"),
+        ("██║  ███╗█████╗  ██╔████╔██║██║██╔██╗ ██║██║", "#7482d4"),
+        ("██║   ██║██╔══╝  ██║╚██╔╝██║██║██║╚██╗██║██║", "#8d76c8"),
+        ("╚██████╔╝███████╗██║ ╚═╝ ██║██║██║ ╚████║██║", "#ab6ea4"),
+        (" ╚═════╝ ╚══════╝╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝", "#c3677f"),
+    ]
+    console.print()
+    for line, color in logo_lines:
+        console.print(line, style=f"bold {color}")
+
+    meta = Text()
+    meta.append("\nTips for getting started:\n", style="bold white")
+    meta.append("  1. Ask questions, edit files, or run shell commands.\n", style="dim")
+    meta.append("  2. Use ", style="dim")
+    meta.append("@path", style="#4796e3")
+    meta.append(" to attach files, ", style="dim")
+    meta.append("!cmd", style="#4796e3")
+    meta.append(" for shell, ", style="dim")
+    meta.append("Shift+Tab", style="#4796e3")
+    meta.append(" for mode, ", style="dim")
+    meta.append("/help", style="#4796e3")
+    meta.append(" for commands.\n", style="dim")
+    meta.append(f"\n  {agent.provider} · {agent.model} · {ROOT}\n", style="dim")
+    console.print(meta)
 
 
 def make_prompt(agent):
-    """Input box with a command menu, history and status bar. Falls back to input()."""
-    plain = lambda: input(f"\n{ACCENT}{agent.mode} ❯{OFF} ")
+    """Gemini-style bordered input box with command menu, history, and status footer."""
+    plain = lambda: input(f"\n{ACCENT}✦ {agent.mode} >{OFF} ")
     try:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.completion import Completer, Completion
@@ -287,20 +314,48 @@ def make_prompt(agent):
         event.app.invalidate()
 
     def status():
-        notes = {"ask": "asks before changes", "auto": "edits without asking", "plan": "read only"}
-        return HTML(" <b>{}</b> {}   {}   {} tokens ").format(
-            agent.mode, notes[agent.mode], agent.model.split("/")[-1], agent.used_in + agent.used_out)
+        mode_colors = {"ask": "#4796e3", "auto": "#c3677f", "plan": "#847ace"}
+        color = mode_colors.get(agent.mode, "#4796e3")
+        short_model = agent.model.split("/")[-1]
+        short_root = os.path.basename(str(ROOT)) or str(ROOT)
+        tokens = agent.used_in + agent.used_out
+        return HTML(
+            f" <style fg='#8a919e'>{short_root}</style>"
+            f"  <style fg='#555555'>|</style>  "
+            f"<style fg='{color}'><b>{agent.mode}</b></style>"
+            f"  <style fg='#555555'>|</style>  "
+            f"<style fg='#8a919e'>{short_model}</style>"
+            f"  <style fg='#555555'>|</style>  "
+            f"<style fg='#8a919e'>{tokens:,} tokens</style> "
+        )
 
     SESSION.parent.mkdir(parents=True, exist_ok=True)
     session = PromptSession(
-        history=FileHistory(str(SESSION.with_name("input_history"))), completer=Menu(),
-        complete_while_typing=True, key_bindings=keys, bottom_toolbar=status,
-        style=Style.from_dict({"prompt": "#2dd4bf bold", "bottom-toolbar": "noreverse #888888",
-                               "frame": "#555555"}))
+        history=FileHistory(str(SESSION.with_name("input_history"))),
+        completer=Menu(),
+        complete_while_typing=True,
+        key_bindings=keys,
+        bottom_toolbar=status,
+        style=Style.from_dict({
+            "prompt": "#4796e3 bold",
+            "bottom-toolbar": "noreverse #8a919e",
+            "completion-menu.completion": "bg:#1e1f22 #e6edf3",
+            "completion-menu.completion.current": "bg:#4796e3 #ffffff bold",
+            "completion-menu.meta.completion": "bg:#1e1f22 #8a919e",
+            "completion-menu.meta.completion.current": "bg:#4796e3 #e6edf3",
+        })
+    )
 
     def fancy():
-        print(f"{DIM}{'─' * min(shutil.get_terminal_size().columns, 100)}{OFF}")
-        return session.prompt([("class:prompt", "❯ ")])
+        width = min(shutil.get_terminal_size().columns, 100)
+        border = "─" * (width - 2)
+        print(f"{GRAY}╭{border}╮{OFF}")
+        try:
+            text = session.prompt([("class:prompt", "> ")],
+                                  rprompt=[("fg:#555555", "Type your message or @path/to/file")])
+        finally:
+            print(f"{GRAY}╰{border}╯{OFF}")
+        return text
 
     return fancy
 
@@ -312,7 +367,10 @@ class Spinner:
             from rich.console import Console
             console = Console()
             if console.is_terminal:
-                self.status = console.status("[#2dd4bf]Working…[/] [dim]Ctrl+C to stop[/]", spinner="dots")
+                self.status = console.status(
+                    "[#4796e3]✦[/] [#847ace]Thinking…[/] [dim](Ctrl+C to cancel)[/]",
+                    spinner="dots"
+                )
                 self.status.start()
         except ImportError:
             pass
@@ -370,29 +428,37 @@ class Terminal:
 
     def request(self, what):
         """Show what needs approval: a list is a diff, a string is an action."""
+        width = min(shutil.get_terminal_size().columns, 88)
+        bar = "─" * max(width - 4, 20)
+        print(f"\n{GRAY}╭─ {BLUE}Action Approval{GRAY} {bar[17:]}╮{OFF}")
         if isinstance(what, list):
             for line in what:
                 color = GREEN if line[:1] == "+" else RED if line[:1] == "-" else DIM
-                print(color + clean(line) + OFF)
+                print(f"{GRAY}│{OFF} {color}{clean(line)}{OFF}")
         else:
-            print((RED if what.startswith("REMOTE ") else CYAN) + clean(what) + OFF)
+            color = RED if what.startswith("REMOTE ") else PURPLE
+            print(f"{GRAY}│{OFF} {color}{clean(what)}{OFF}")
+        print(f"{GRAY}╰{bar}╯{OFF}")
 
     def ask(self):
-        print(f"{ACCENT}  Allow this?{OFF}  {BOLD}1{OFF} yes   {BOLD}2{OFF} yes, don't ask again   {BOLD}3{OFF} no")
-        answer = input(f"{ACCENT}  ❯ {OFF}").strip().lower()
+        print(f"{BLUE}  ? Apply this change?{OFF}")
+        print(f"    {BOLD}1{OFF}  Yes, allow once")
+        print(f"    {BOLD}2{OFF}  Yes, allow always for this session")
+        print(f"    {BOLD}3{OFF}  No, cancel (Esc)")
+        answer = input(f"{BLUE}  > {OFF}").strip().lower()
         return {"1": "y", "2": "a", "3": "n"}.get(answer, answer)
 
     def tool(self, name, label):
-        print(f"{ACCENT}▸ {BOLD}{clean(name)}{OFF} {DIM}{clean(label)}{OFF}")
+        print(f"{PURPLE}✦{OFF} {BOLD}{clean(name)}{OFF} {DIM}({clean(label)}){OFF}")
 
     def result(self, name, content):
         if name in ("read_file", "list_files", "search"):
-            print(f"{DIM}  │ {len(content.splitlines())} lines{OFF}")
+            print(f"{DIM}  ╰─ {len(content.splitlines())} lines{OFF}")
         else:
             preview(content)
 
     def error(self, message):
-        print(f"{OFF}{RED}{clean(message)}{OFF}")
+        print(f"{OFF}{RED}✕ {clean(message)}{OFF}")
 
     def note(self, message):
-        print(f"{DIM}{clean(message)}{OFF}")
+        print(f"{GRAY}ℹ {clean(message)}{OFF}")
