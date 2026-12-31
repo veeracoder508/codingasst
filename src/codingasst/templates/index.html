@@ -442,6 +442,9 @@
     .code-wrapper code.hljs { background: transparent; padding: 0; }
     .icon-btn { white-space: nowrap; }
     @media (max-width: 440px) { .brand span { display: none; } .icon-btn { padding: 8px 10px; } }
+    #model-select { max-width: 210px; }
+    #model-select option { background: var(--surface); }
+    @media (max-width: 600px) { #model-select { max-width: 96px; } header .icon-btn { padding: 8px; font-size: 12px; } }
   </style>
 </head>
 <body>
@@ -451,6 +454,7 @@
       <span>Reasoning Chat</span>
     </div>
     <div class="header-actions">
+      <select id="model-select" class="icon-btn" aria-label="Model"></select>
       <button id="theme-btn" class="icon-btn" type="button">Dark mode</button>
       <button id="export-btn" class="icon-btn" type="button">Download</button>
       <button id="reset-btn" class="icon-btn" type="button">New chat</button>
@@ -498,6 +502,22 @@
     const sendIcon = document.getElementById("send-icon");
     const stopIcon = document.getElementById("stop-icon");
     const resetBtn = document.getElementById("reset-btn");
+    const modelSelect = document.getElementById("model-select");
+
+    // Model picker: only models whose API key is set on the server can be chosen
+    fetch("/models").then((res) => res.json()).then((models) => {
+      let saved = null;
+      try { saved = localStorage.getItem("model"); } catch {}
+      for (const m of models) {
+        const option = new Option(m.ready ? m.label : `${m.label}: no key`, m.id, m.default, m.default);
+        option.disabled = !m.ready;
+        modelSelect.add(option);
+      }
+      if (models.some((m) => m.id === saved && m.ready)) modelSelect.value = saved;
+    }).catch(() => {});
+    modelSelect.addEventListener("change", () => {
+      try { localStorage.setItem("model", modelSelect.value); } catch {}
+    });
     const themeBtn = document.getElementById("theme-btn");
 
     let isStreaming = false;
@@ -726,7 +746,7 @@
         const res = await fetch("/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message }),
+          body: JSON.stringify({ message, model: modelSelect.value }),
           signal: abortController.signal,
         });
 
