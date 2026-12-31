@@ -174,4 +174,4 @@ def reset():
 
 
 if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", threaded=True, host='0.0.0.0')
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", threaded=True)

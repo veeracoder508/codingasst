@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Terminal coding assistant on OpenRouter. Needs: pip install requests rich"""
-import argparse, base64, difflib, hashlib, fnmatch, json, os, re, subprocess, sys
+import argparse, base64, difflib, hashlib, fnmatch, json, os, re, shutil, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
@@ -220,6 +220,115 @@ def show(name):
         print(clean(text))
 
 
+# ----- interface -----
+ACCENT = "\033[38;2;45;212;191m"
+COMMANDS = {
+    "/help": "show all commands", "/mode": "ask, auto or plan", "/model": "change model",
+    "/provider": "openrouter or nvidia", "/effort": "Kimi reasoning effort", "/ask": "quick Gemini answer",
+    "/ssh": "manage SSH hosts", "/think": "show or hide reasoning", "/init": "write project notes",
+    "/compact": "summarize the chat", "/undo": "revert last file change", "/tokens": "token usage",
+    "/show": "view a file", "/raw": "plain or formatted replies", "/clear": "new chat", "/exit": "quit",
+}
+MODES = ("ask", "auto", "plan")
+
+
+def preview(text, lines=5):
+    """Show the first few lines of a tool result."""
+    rows = clean(text).strip().splitlines() or ["(no output)"]
+    for row in rows[:lines]:
+        print(f"{DIM}  │ {row[:160]}{OFF}")
+    if len(rows) > lines:
+        print(f"{DIM}  │ … {len(rows) - lines} more lines{OFF}")
+
+
+def banner(agent):
+    try:
+        from rich.console import Console
+        from rich.panel import Panel
+        from rich.text import Text
+    except ImportError:
+        return print(f"codingasst | {agent.model} | {ROOT} | /help")
+    body = Text()
+    body.append("codingasst", style="bold #2dd4bf")
+    body.append(f"\n{agent.provider} · {agent.model}\n{ROOT}\n\n", style="dim")
+    body.append("/ commands   @ files   ! shell   Shift+Tab mode   Ctrl+C stop")
+    Console().print(Panel(body, border_style="#2dd4bf", expand=False, padding=(0, 2)))
+
+
+def make_prompt(agent):
+    """Input box with a command menu, history and status bar. Falls back to input()."""
+    plain = lambda: input(f"\n{ACCENT}{agent.mode} ❯{OFF} ")
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.formatted_text import HTML
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.styles import Style
+    except ImportError:
+        print(f"{DIM}For the full interface: pip install prompt_toolkit rich{OFF}")
+        return plain
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return plain
+
+    class Menu(Completer):
+        def get_completions(self, document, event):
+            before = document.text_before_cursor
+            if before.startswith("/") and " " not in before:
+                for name, info in COMMANDS.items():
+                    if name.startswith(before):
+                        yield Completion(name, -len(before), display_meta=info)
+            word = before.split(" ")[-1]
+            if word.startswith("@"):
+                for count, (_, rel) in enumerate(c for c in walk() if word[1:].lower() in c[1].lower()):
+                    if count == 20:
+                        break
+                    yield Completion("@" + rel, -len(word))
+
+    keys = KeyBindings()
+
+    @keys.add("s-tab")
+    def next_mode(event):
+        agent.mode = MODES[(MODES.index(agent.mode) + 1) % len(MODES)]
+        event.app.invalidate()
+
+    def status():
+        notes = {"ask": "asks before changes", "auto": "edits without asking", "plan": "read only"}
+        return HTML(" <b>{}</b> {}   {}   {} tokens ").format(
+            agent.mode, notes[agent.mode], agent.model.split("/")[-1], agent.used_in + agent.used_out)
+
+    SESSION.parent.mkdir(parents=True, exist_ok=True)
+    session = PromptSession(
+        history=FileHistory(str(SESSION.with_name("input_history"))), completer=Menu(),
+        complete_while_typing=True, key_bindings=keys, bottom_toolbar=status,
+        style=Style.from_dict({"prompt": "#2dd4bf bold", "bottom-toolbar": "noreverse #888888",
+                               "frame": "#555555"}))
+
+    def fancy():
+        print(f"{DIM}{'─' * min(shutil.get_terminal_size().columns, 100)}{OFF}")
+        return session.prompt([("class:prompt", "❯ ")])
+
+    return fancy
+
+
+class Spinner:
+    def __init__(self):
+        self.status = None
+        try:
+            from rich.console import Console
+            console = Console()
+            if console.is_terminal:
+                self.status = console.status("[#2dd4bf]Working…[/] [dim]Ctrl+C to stop[/]", spinner="dots")
+                self.status.start()
+        except ImportError:
+            pass
+
+    def stop(self):
+        if self.status:
+            self.status.stop()
+            self.status = None
+
+
 def safe_path(name):
     path = (ROOT / name).resolve()
     if path != ROOT and ROOT not in path.parents:
@@ -315,62 +424,68 @@ class Agent:
         content, details, calls, thinking = [], [], {}, False
         kept = []
         markdown = MarkdownStream() if self.pretty else None
-        with requests.post(config["url"], json=body, stream=True, timeout=(10, 180),
-                           headers={"Authorization": f"Bearer {self.key}"}) as res:
-            if not res.ok:
-                raise RuntimeError(f"API error {res.status_code}: {res.text[:500]}")
-            for raw in res.iter_lines():
-                line = raw.decode("utf-8", "replace")
-                if not line.startswith("data: "):
-                    continue
-                if line == "data: [DONE]":
-                    break
-                chunk = json.loads(line[6:])
-                if chunk.get("error"):
-                    raise RuntimeError(chunk["error"].get("message", "stream error"))
-                usage = chunk.get("usage")
-                if usage:
-                    self.used_in += usage.get("prompt_tokens", 0)
-                    self.used_out += usage.get("completion_tokens", 0)
-                if not chunk.get("choices"):
-                    continue
-                delta = chunk["choices"][0].get("delta") or {}
-                reasoning = delta.get("reasoning") or delta.get("reasoning_content")
-                kept.append(delta.get("reasoning_content") or "")
-                if reasoning and self.think:
-                    print(DIM + clean(reasoning), end="", flush=True)
-                    thinking = True
-                for d in delta.get("reasoning_details") or []:
-                    last = details[-1] if details else None
-                    if last and (last.get("type"), last.get("index")) == (d.get("type"), d.get("index")):
-                        for k, v in d.items():
-                            if k in ("text", "summary", "data") and v:
-                                last[k] = (last.get(k) or "") + v
-                            elif v is not None:
-                                last[k] = v
-                    else:
-                        details.append(dict(d))
-                if delta.get("content"):
-                    if thinking:
-                        print(OFF + "\n")
-                        thinking = False
-                    content.append(delta["content"])
-                    if markdown:
-                        markdown.feed(delta["content"])
-                    else:
-                        print(clean(delta["content"]), end="", flush=True)
-                for c in delta.get("tool_calls") or []:
-                    slot = calls.setdefault(c.get("index", 0), {
-                        "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                    slot["id"] = c.get("id") or slot["id"]
-                    fn = c.get("function") or {}
-                    slot["function"]["name"] = fn.get("name") or slot["function"]["name"]
-                    slot["function"]["arguments"] += fn.get("arguments") or ""
-        print(OFF, end="")
-        if markdown:
-            markdown.close()
-        else:
-            print()
+        spinner = Spinner()
+        try:
+            with requests.post(config["url"], json=body, stream=True, timeout=(10, 180),
+                               headers={"Authorization": f"Bearer {self.key}"}) as res:
+                if not res.ok:
+                    raise RuntimeError(f"API error {res.status_code}: {res.text[:500]}")
+                for raw in res.iter_lines():
+                    line = raw.decode("utf-8", "replace")
+                    if not line.startswith("data: "):
+                        continue
+                    if line == "data: [DONE]":
+                        break
+                    chunk = json.loads(line[6:])
+                    if chunk.get("error"):
+                        raise RuntimeError(chunk["error"].get("message", "stream error"))
+                    usage = chunk.get("usage")
+                    if usage:
+                        self.used_in += usage.get("prompt_tokens", 0)
+                        self.used_out += usage.get("completion_tokens", 0)
+                    if not chunk.get("choices"):
+                        continue
+                    delta = chunk["choices"][0].get("delta") or {}
+                    reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                    kept.append(delta.get("reasoning_content") or "")
+                    if reasoning and self.think:
+                        spinner.stop()
+                        print(DIM + clean(reasoning), end="", flush=True)
+                        thinking = True
+                    for d in delta.get("reasoning_details") or []:
+                        last = details[-1] if details else None
+                        if last and (last.get("type"), last.get("index")) == (d.get("type"), d.get("index")):
+                            for k, v in d.items():
+                                if k in ("text", "summary", "data") and v:
+                                    last[k] = (last.get(k) or "") + v
+                                elif v is not None:
+                                    last[k] = v
+                        else:
+                            details.append(dict(d))
+                    if delta.get("content"):
+                        if thinking:
+                            print(OFF + "\n")
+                            thinking = False
+                        spinner.stop()
+                        content.append(delta["content"])
+                        if markdown:
+                            markdown.feed(delta["content"])
+                        else:
+                            print(clean(delta["content"]), end="", flush=True)
+                    for c in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(c.get("index", 0), {
+                            "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                        slot["id"] = c.get("id") or slot["id"]
+                        fn = c.get("function") or {}
+                        slot["function"]["name"] = fn.get("name") or slot["function"]["name"]
+                        slot["function"]["arguments"] += fn.get("arguments") or ""
+            print(OFF, end="")
+            if markdown:
+                markdown.close()
+            else:
+                print()
+        finally:
+            spinner.stop()
         msg = {"role": "assistant", "content": "".join(content)}
         if details:
             msg["reasoning_details"] = details
@@ -387,7 +502,9 @@ class Agent:
             return True
         if not self.interactive:
             return False
-        answer = input(f"{BOLD}Allow? [y]es / [n]o / [a]lways: {OFF}").strip().lower()
+        print(f"{ACCENT}  Allow this?{OFF}  {BOLD}1{OFF} yes   {BOLD}2{OFF} yes, don't ask again   {BOLD}3{OFF} no")
+        answer = input(f"{ACCENT}  ❯ {OFF}").strip().lower()
+        answer = {"1": "y", "2": "a", "3": "n"}.get(answer, answer)
         if answer == "a":
             self.allowed.add(key)
         return answer in ("y", "a")
@@ -504,8 +621,10 @@ class Agent:
                     try:
                         args = json.loads(call["function"]["arguments"] or "{}")
                         label = args.get("path") or args.get("regex") or args.get("pattern") or ""
-                        print(f"{CYAN}• {clean(name)} {clean(label)}{OFF}")
+                        print(f"{ACCENT}▸ {BOLD}{clean(name)}{OFF} {DIM}{clean(label)}{OFF}")
                         result["content"] = str(self.run_tool(name, args))[:MAX_OUT]
+                        if name in ("read_file", "list_files", "search"):
+                            print(f"{DIM}  │ {len(result['content'].splitlines())} lines{OFF}")
                     except Exception as e:
                         result["content"] = f"Error: {e}"
                         print(RED + clean(result["content"]) + OFF)
@@ -587,12 +706,12 @@ class MCPClient:
     def run(self, command):
         return self.call("run_command", {"command": command})
 
-    def call(self, name, arguments):
+    def call(self, name, arguments, lines=5):
         if not self.proc or self.proc.poll() is not None:
             self.start()
         result = self.request("tools/call", {"name": name, "arguments": arguments})
         output = "\n".join(c.get("text", "") for c in result["content"])
-        print(DIM + clean(output[-2000:]) + OFF)
+        preview(output, lines)
         return output
 
 
@@ -604,7 +723,7 @@ def shell(cmd):
     except subprocess.TimeoutExpired:
         return "Command timed out after 120 s"
     output = (p.stdout + p.stderr)[-MAX_OUT:]
-    print(DIM + clean(output[-2000:]) + OFF)
+    preview(output, 20)
     return f"Exit code {p.returncode}\n{output}"
 
 
@@ -676,12 +795,16 @@ def main():
         print(f"{DIM}For highlighted code: pip install rich{OFF}")
 
     def send(text):
+        started, before = time.monotonic(), agent.used_in + agent.used_out
         try:
             agent.ask(attach(text))
         except KeyboardInterrupt:
             print(OFF + "\nStopped.")
         except (requests.RequestException, RuntimeError, ValueError) as e:
             print(f"{OFF}{RED}{clean(e)}{OFF}")
+        used = agent.used_in + agent.used_out - before
+        if agent.interactive:
+            print(f"{DIM}  {time.monotonic() - started:.1f}s" + (f" · {used} tokens" if used else "") + OFF)
         SESSION.parent.mkdir(parents=True, exist_ok=True)
         SESSION.touch(mode=0o600)
         SESSION.write_text(json.dumps(agent.history), encoding="utf-8")
@@ -690,10 +813,11 @@ def main():
         agent.interactive = False
         return send(opts.prompt)
 
-    print(f"{BOLD}Coding assistant{OFF} in {ROOT}\n{DIM}{agent.model}  |  /help{OFF}")
+    banner(agent)
+    read_line = make_prompt(agent)
     while True:
         try:
-            line = input(f"\n[{agent.mode}] > ").strip()
+            line = read_line().strip()
         except (EOFError, KeyboardInterrupt):
             break
         cmd, _, arg = line.partition(" ")
@@ -734,7 +858,7 @@ def main():
                     set_hosts([h for h in agent.ssh_hosts if h != host.strip()])
                 print("Allowed SSH hosts:", ", ".join(agent.ssh_hosts) or "none")
             elif cmd == "/ask" and arg:
-                agent.mcp.call("ask_ai", {"question": arg})
+                agent.mcp.call("ask_ai", {"question": arg}, lines=200)
             elif cmd == "/think":
                 agent.think = not agent.think
                 print("Reasoning", "shown" if agent.think else "hidden")
