@@ -264,6 +264,10 @@ class Agent:
             if not self.approve("open:" + host, f"Open {url}"):
                 return "The user declined to open this page."
             return self.mcp.call("open_url", {"url": url, "find": args.get("find") or ""})
+        if name.startswith("ref_"):  # public lookups share the web search permission
+            if not self.approve("web_search", f"Look up {name}: {json.dumps(args)}"):
+                return "The user declined this lookup."
+            return self.mcp.call(name, args)
         if name.startswith(PLUGINS):
             service = name.split("_")[0]
             if not self.approve("plugin:" + service,
@@ -292,6 +296,7 @@ class Agent:
         self.history.append({"role": "user", "content": text})
         for _ in range(MAX_STEPS):
             tools = READ_TOOLS if self.mode == "plan" else READ_TOOLS + WRITE_TOOLS
+            tools = tools + self.mcp.plugin_tools(("ref_",))
             if self.mode != "plan":
                 tools = tools + self.mcp.plugin_tools()
             if os.environ.get("GEMINI_API_KEY"):
@@ -365,7 +370,7 @@ class MCPClient:
         raise RuntimeError("The MCP server stopped")
 
     def start(self):
-        server = Path(__file__).resolve().with_name("mcp_server.py")
+        server = Path(__file__).resolve().parent.parent / "tools" / "mcp_server.py"
         # The server needs these keys; commands run in Docker never receive them
         env = {k: v for k, v in os.environ.items() if k not in SECRETS or k in ("GEMINI_API_KEY", "TAVILY_API_KEY", "GITHUB_TOKEN")}
         # Own process group, so Ctrl+C stops the reply without killing the server
@@ -383,13 +388,13 @@ class MCPClient:
             self.proc.kill()
             self.proc = None
 
-    def plugin_tools(self):
+    def plugin_tools(self, prefixes=PLUGINS):
         if not self.proc or self.proc.poll() is not None:
             self.start()
         return [{"type": "function", "function": {
                     "name": t["name"], "description": t["description"],
                     "parameters": t["inputSchema"]}}
-                for t in self.request("tools/list", {})["tools"] if t["name"].startswith(PLUGINS)]
+                for t in self.request("tools/list", {})["tools"] if t["name"].startswith(prefixes)]
 
     def run(self, command):
         return self.call("run_command", {"command": command})
@@ -435,6 +440,6 @@ def attach(text, warn):
             *({"type": "image_url", "image_url": {"url": u}} for u in images)]
 
 
-if __name__ == "__main__":  # keeps `python -m codingasst.agent` working
-    from .cli import main
+if __name__ == "__main__":  # keeps `python -m codingasst.app.agent` working
+    from ..cli import main
     main()

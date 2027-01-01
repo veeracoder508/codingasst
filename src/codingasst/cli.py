@@ -5,16 +5,17 @@ import os
 import re
 import sys
 import time
+import io
 
 import requests
 
-from .agent import (ALIASES, KIMI, PROVIDERS, SESSION, Agent, attach, shell)
+from .app.agent import (ALIASES, KIMI, PROVIDERS, SESSION, Agent, attach, shell)
 from .ui import (DIM, OFF, HELP, Console, Terminal, banner, make_prompt, preview, show, formatted)
 
 
 def main():
     for stream in (sys.stdout, sys.stderr):  # symbols must not crash a Windows pipe
-        if hasattr(stream, "reconfigure"):
+        if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description="Terminal coding assistant")
     ap.add_argument("-p", "--prompt", help="answer one prompt and exit (no changes unless --auto)")
@@ -39,7 +40,12 @@ def main():
     if os.name == "nt":
         os.system("")  # enables colors in the Windows terminal
     ui = Terminal()
-    agent = Agent(key, opts.model or PROVIDERS[provider]["model"], provider, ui)
+    agent = Agent(
+        key,
+        opts.model or PROVIDERS[provider]["model"],
+        provider=provider,
+        ui=ui,
+    )
     agent.mode = "auto" if opts.auto else "ask"
 
     def set_hosts(hosts):

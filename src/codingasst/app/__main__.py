@@ -2,6 +2,7 @@ import json
 import os
 import secrets
 import uuid
+from typing import Any
 
 import requests
 from flask import Flask, Response, jsonify, render_template, request, session, stream_with_context
@@ -96,7 +97,9 @@ def history_route():
 @app.route("/chat", methods=["POST"])
 def chat():
     data = request.get_json(silent=True)
-    message = data.get("message") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON body"}), 400
+    message = data.get("message")
     if not isinstance(message, str) or not message.strip():
         return jsonify({"error": "Empty message"}), 400
     choice = data.get("model") or default_choice()
@@ -156,7 +159,7 @@ def chat():
         finally:
             # Save both sides together, including a partial reply after Stop.
             if content:
-                reply = {"role": "assistant", "content": "".join(content)}
+                reply: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
                 if complete and details:
                     reply["reasoning_details"] = details
                 if complete and thoughts and model == KIMI:

@@ -30,7 +30,12 @@ from pathlib import Path
 
 import requests
 
-import plugins
+try:
+    from . import plugins
+    from . import sources
+except ImportError:
+    import plugins
+    import sources
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 IMAGE = os.environ.get("AGENT_IMAGE", "python:3.12-slim")
@@ -167,6 +172,12 @@ class PageText(HTMLParser):
     def text(self):
         lines = (" ".join(l.split()) for l in "".join(self.parts).split("\n"))
         return "\n".join(l for l in lines if l)
+
+
+def html_to_text(markup):
+    page = PageText("https://devdocs.io/")
+    page.feed(markup)
+    return page.text()
 
 
 def check_public(url):
@@ -370,7 +381,7 @@ def handle(method, params):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [TOOL, CURL_TOOL, TIME_TOOL, SEARCH_TOOL, OPEN_TOOL, ASK_TOOL] + plugins.definitions() + ([SSH_TOOL] if SSH_HOSTS else [])}
+        return {"tools": [TOOL, CURL_TOOL, TIME_TOOL, SEARCH_TOOL, OPEN_TOOL, ASK_TOOL] + plugins.definitions() + sources.definitions() + ([SSH_TOOL] if SSH_HOSTS else [])}
     if method == "tools/call":
         arguments = params.get("arguments") or {}
         if params.get("name") == "curl":
@@ -383,6 +394,8 @@ def handle(method, params):
             text, failed = open_url(arguments)
         elif params.get("name") == "ask_ai":
             text, failed = ask_ai(arguments)
+        elif params.get("name") in sources.ALL:
+            text, failed = sources.call(params["name"], arguments, html_to_text)
         elif params.get("name") in plugins.ALL:
             text, failed = plugins.call(params["name"], arguments)
         elif params.get("name") == "ssh":

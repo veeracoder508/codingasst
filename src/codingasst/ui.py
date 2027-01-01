@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sys
+from typing import cast
 
 try:
     import readline  # arrow keys for the plain prompt (not on Windows)
@@ -13,9 +14,9 @@ try:
     from rich.markdown import Markdown
     from rich.syntax import Syntax
 except ImportError:
-    Console = None
+    Console = Markdown = Syntax = None
 
-from .agent import ROOT, SESSION, safe_path, walk
+from .app.agent import ROOT, SESSION, safe_path, walk
 
 THEME = os.environ.get("AGENT_THEME", "monokai")  # any Pygments style name
 
@@ -105,26 +106,33 @@ def _wrap(part):
     return part if re.fullmatch(r"[\w.]+", part) else f"({part})"
 
 
-def latex_to_text(tex):
+from typing import cast
+
+def latex_to_text(tex: str) -> str:
+    symbols = cast(dict[str, str], SYMBOLS)
+    accents = cast(dict[str, str], ACCENTS)
+    sup = cast(dict[str, str], SUP)
+    sub = cast(dict[str, str], SUB)
+
     tex = tex.replace("\\{", "\x01").replace("\\}", "\x02")
     tex = re.sub(r"\\(begin|end)\{[^{}]*\}(\{[c|lr]*\})?", "", tex)
     tex = re.sub(r"\\(left|right|big|Big|bigg|Bigg|displaystyle|limits)(?![A-Za-z])\.?", "", tex)
     tex = tex.replace("\\\\", "\n").replace("&", " ")
     tex = re.sub(r"\\mathbb\{([NZQRC])\}", lambda m: dict(zip("NZQRC", "ℕℤℚℝℂ"))[m[1]], tex)
     tex = re.sub(r"\^\s*\\circ(?![A-Za-z])", "°", tex)
-    tex = re.sub(r"\\([A-Za-z]+)", lambda m: SYMBOLS.get(m[1], m[0]), tex)
+    tex = re.sub(r"\\([A-Za-z]+)", lambda m: symbols.get(m[1], m[0]), tex)
     previous = None
     while tex != previous:  # innermost braces first, so nesting works
         previous = tex
         tex = re.sub(r"\\(?:text\w*|math\w+|operatorname|boxed)\s*" + GROUP, r"\1", tex)
-        tex = re.sub(r"\\(vec|hat|bar|dot|tilde)\s*" + GROUP, lambda m: m[2] + ACCENTS[m[1]], tex)
-        tex = re.sub(r"\^\s*" + GROUP, lambda m: _script("^", SUP, m[1]), tex)
-        tex = re.sub(r"_\s*" + GROUP, lambda m: _script("_", SUB, m[1]), tex)
+        tex = re.sub(r"\\(vec|hat|bar|dot|tilde)\s*" + GROUP, lambda m: m[2] + accents[m[1]], tex)
+        tex = re.sub(r"\^\s*" + GROUP, lambda m: _script("^", sup, m[1]), tex)
+        tex = re.sub(r"_\s*" + GROUP, lambda m: _script("_", sub, m[1]), tex)
         tex = re.sub(r"\\[dt]?frac\s*" + GROUP + r"\s*" + GROUP,
                      lambda m: f"{_wrap(m[1])}/{_wrap(m[2])}", tex)
         tex = re.sub(r"\\sqrt\s*" + GROUP, lambda m: "√" + _wrap(m[1]), tex)
-    tex = re.sub(r"\^(\w)", lambda m: _script("^", SUP, m[1]), tex)
-    tex = re.sub(r"_(\w)", lambda m: _script("_", SUB, m[1]), tex)
+    tex = re.sub(r"\^(\w)", lambda m: _script("^", sup, m[1]), tex)
+    tex = re.sub(r"_(\w)", lambda m: _script("_", sub, m[1]), tex)
     tex = re.sub(r"\\[,;:! ]|\\q?quad", " ", tex)
     tex = re.sub(r"\\([A-Za-z]+|[%$#&_])", r"\1", tex)  # \sin -> sin, \% -> %
     tex = tex.replace("{", "").replace("}", "").replace("\x01", "{").replace("\x02", "}")
@@ -168,7 +176,8 @@ def render_math(markdown):
 
 def render(text):
     if formatted():
-        Console().print(Markdown(render_math(clean(text)), code_theme=THEME, hyperlinks=False))
+        if Console != None and Markdown != None:
+            Console().print(Markdown(render_math(clean(text)), code_theme=THEME, hyperlinks=False))
     else:
         print(clean(text))
 
@@ -211,8 +220,9 @@ def show(name):
     if path.suffix.lower() in (".md", ".markdown"):
         render(text)
     elif formatted():
-        Console().print(Syntax(clean(text), Syntax.guess_lexer(str(path), text),
-                               theme=THEME, line_numbers=True))
+        if Console != None and Syntax != None:
+            Console().print(Syntax(clean(text), Syntax.guess_lexer(str(path), text),
+                                theme=THEME, line_numbers=True))
     else:
         print(clean(text))
 
@@ -289,7 +299,7 @@ def make_prompt(agent):
         return plain
 
     class Menu(Completer):
-        def get_completions(self, document, event):
+        def get_completions(self, document, complete_event):
             before = document.text_before_cursor
             if before.startswith("/") and " " not in before:
                 for name, info in COMMANDS.items():

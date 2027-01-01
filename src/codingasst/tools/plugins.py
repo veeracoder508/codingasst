@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from typing import Any, Literal, overload
+
 import requests
 
 CONFIG = Path.home() / ".config" / "coding-agent"
@@ -112,7 +114,12 @@ def drive_read(id):
     return f"{info['name']}\n\n{data.decode('utf-8', 'replace')}"
 
 
-def github(path, params=None, raw=False):
+@overload
+def github(path: str, params: dict[str, Any] | None = None, raw: Literal[False] = False) -> Any: ...
+@overload
+def github(path: str, params: dict[str, Any] | None = None, raw: Literal[True] = True) -> str: ...
+
+def github(path: str, params: dict[str, Any] | None = None, raw: bool = False) -> Any:
     res = requests.get(f"https://api.github.com{path}", params=params, timeout=30, headers={
         "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
         "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"})
