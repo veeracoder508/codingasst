@@ -6,11 +6,15 @@ import uuid
 import requests
 from flask import Flask, Response, jsonify, render_template, request, session, stream_with_context
 
+try:
+    from .models import KIMI, NVIDIA_MODELS, OPTIONS
+except ImportError:  # run as a script: python app.py
+    from models import KIMI, NVIDIA_MODELS, OPTIONS
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
 NEMOTRON = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-KIMI = "moonshotai/kimi-k3.1-pro"
 PROVIDERS = {
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"),
     "nvidia": ("https://integrate.api.nvidia.com/v1/chat/completions", "NVIDIA_API_KEY"),
@@ -22,8 +26,9 @@ MODELS = {
     "nvidia": {"label": "Nemotron (NVIDIA)", "provider": "nvidia", "model": NEMOTRON,
                "options": {"max_tokens": 65536, "reasoning_budget": 16384, "temperature": 0.6,
                            "top_p": 0.95, "chat_template_kwargs": {"enable_thinking": True}}},
-    "kimi": {"label": "Kimi K3.1 Pro (NVIDIA)", "provider": "nvidia", "model": KIMI,
-             "options": {"max_tokens": 16384, "seed": 0, "reasoning_effort": "low"}},
+    **{name: {"label": f"{label} (NVIDIA)", "provider": "nvidia", "model": model,
+              "options": OPTIONS[model]}
+       for name, (label, model, _) in NVIDIA_MODELS.items()},
 }
 
 

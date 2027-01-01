@@ -6,6 +6,8 @@ from pathlib import Path
 
 import requests
 
+from .models import KIMI, NVIDIA_MODELS, OPTIONS
+
 
 PROVIDERS = {
     "openrouter": {
@@ -22,8 +24,8 @@ PROVIDERS = {
                   "top_p": 0.95, "chat_template_kwargs": {"enable_thinking": True}},
     },
 }
-KIMI = "moonshotai/kimi-k3.1-pro"
-ALIASES = {"kimi": KIMI, "nemotron": PROVIDERS["nvidia"]["model"]}
+ALIASES = {"nemotron": PROVIDERS["nvidia"]["model"],
+           **{name: model for name, (_, model, _) in NVIDIA_MODELS.items()}}
 SECRETS = {p["key"] for p in PROVIDERS.values()} | {"GEMINI_API_KEY", "TAVILY_API_KEY", "GITHUB_TOKEN"}  # never passed to commands
 IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
 ROOT = Path.cwd().resolve()
@@ -120,8 +122,10 @@ class Agent:
         if self.provider != "openrouter":  # reasoning_details is OpenRouter-only
             messages = [{k: v for k, v in m.items() if k != "reasoning_details"} for m in messages]
         extra = config["extra"]
+        if self.provider == "nvidia":
+            extra = OPTIONS.get(self.model, extra)
         if self.model == KIMI:
-            extra = {"max_tokens": 16384, "seed": 0, "reasoning_effort": self.effort}
+            extra = {**extra, "reasoning_effort": self.effort}
         else:  # only Kimi gets its earlier reasoning back
             messages = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
         body = {"model": self.model, "messages": messages, "stream": True, **extra}
