@@ -47,8 +47,40 @@ def version_key(slug):
     return [int(n) for n in re.findall(r"\d+", slug)]
 
 
+# Names people and models use that differ from the DevDocs slug
+DOC_ALIASES = {"js": "javascript", "ts": "typescript", "py": "python", "python3": "python",
+               "node.js": "node", "nodejs": "node", "reactjs": "react", "react.js": "react",
+               "vue.js": "vue", "vuejs": "vue", "golang": "go", "c++": "cpp",
+               "postgres": "postgresql",
+               "java": "openjdk", "jdk": "openjdk", "javase": "openjdk", "java_se": "openjdk",
+               "java se": "openjdk"}
+FILLER = {"a", "an", "the", "how", "to", "in", "of", "for", "with", "use", "using",
+          "function", "method", "class", "docs", "documentation"}
+
+
+def search_entries(entries, query, names):
+    """Best matches first. Punctuation is ignored and not every word has to match."""
+    def split(text):
+        return re.findall(r"[a-z0-9_]+", text.lower())
+
+    words = [w for w in split(query) if w not in FILLER and w not in names] or split(query)
+    if not words:
+        return entries[:20]
+    scored = []
+    for e in entries:
+        name = " ".join(split(e["name"]))
+        count = sum(w in name for w in words)
+        if count:
+            scored.append((-count, name != " ".join(words), len(e["name"]), len(scored), e))
+    scored.sort(key=lambda item: item[:4])
+    return [item[4] for item in scored[:20]]
+
+
 def devdocs(to_text, doc, query="", path=""):
-    slugs, doc = docsets(), doc.lower().strip()
+    slugs, asked = docsets(), doc.lower().strip()
+    doc = DOC_ALIASES.get(asked, asked)
+    # Also accept a full DevDocs link as the path
+    path = re.sub(r"^https?://(?:documents\.)?devdocs\.io/[^/]+/", "", path.strip())
     if doc not in slugs:  # "python" means the newest python~x.y
         versions = [s for s in slugs if s.split("~")[0] == doc]
         if not versions:
@@ -56,7 +88,7 @@ def devdocs(to_text, doc, query="", path=""):
             return f"No docset '{doc}'. Similar: {', '.join(close) or 'none'}"
         doc = max(versions, key=version_key)
     if path:
-        page = path.split("#")[0]
+        page = path.split("#")[0].removesuffix(".html")
         if ".." in page or not re.fullmatch(r"[\w./~%()+,!@$'=:-]+", page):
             raise ValueError("Use a path returned by a devdocs search")
         res = get(f"https://documents.devdocs.io/{doc}/{quote(page, safe='/~()!$,=:@%')}.html")
@@ -67,11 +99,11 @@ def devdocs(to_text, doc, query="", path=""):
         if found:
             markup = markup[found.start():]
         return f"{doc}: {path}\n{to_text(markup)}"
-    words = query.lower().split()
-    hits = [e for e in doc_index(doc) if all(w in e["name"].lower() for w in words)]
-    hits.sort(key=lambda e: (e["name"].lower() != query.lower(), len(e["name"])))
+    hits = search_entries(doc_index(doc), query, {asked, doc.split("~")[0]})
     return f"Docset {doc}. Read one with 'path':\n" + (
-        "\n".join(f"{e['name']}  ->  {e['path']}" for e in hits[:20]) or "No matching entry.")
+        "\n".join(f"{e['name']}  ->  {e['path']}" for e in hits) or (
+            "No matching entry. DevDocs is mostly API reference, not tutorials: "
+            "search for a class or function name."))
 
 
 def mdn(to_text, query):
@@ -143,7 +175,7 @@ ALL = {
     "ref_wikipedia": (wikipedia, "Search Wikipedia; give 'title' to read an article",
                       [], ["query", "title", "lang"]),
     "ref_devdocs": (devdocs, "Official programming docs from DevDocs. 'doc' is e.g. python, "
-                             "javascript, react. Search with 'query', then read with 'path'",
+                             "javascript, react, java. Search with 'query', then read with 'path'",
                     ["doc"], ["query", "path"]),
     "ref_mdn": (mdn, "Search MDN for HTML, CSS, JavaScript and web APIs", ["query"], []),
     "ref_stackoverflow": (stackoverflow, "Search Stack Overflow; give a question 'id' to read "

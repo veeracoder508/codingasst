@@ -9,7 +9,7 @@ import io
 
 import requests
 
-from .app.agent import (ALIASES, KIMI, PROVIDERS, SESSION, Agent, attach, shell)
+from .app.agent import (ALIASES, NVIDIA_EXTRA, PROVIDERS, SESSION, Agent, attach, shell)
 from .ui import (DIM, OFF, HELP, Console, Terminal, banner, make_prompt, preview, show, formatted)
 
 
@@ -28,7 +28,7 @@ def main():
     opts = ap.parse_args()
 
     opts.model = ALIASES.get(opts.model, opts.model)
-    if opts.model == KIMI:
+    if opts.model in NVIDIA_EXTRA:
         opts.provider = "nvidia"
     provider = opts.provider or next(
         (n for n, p in PROVIDERS.items() if os.environ.get(p["key"])), "openrouter")
@@ -109,13 +109,16 @@ def main():
                 print(f"{agent.provider}: {agent.model}")
             elif cmd == "/model":
                 name = ALIASES.get(arg, arg)
-                if arg in ALIASES or name == KIMI:
+                if arg in ALIASES or name in NVIDIA_EXTRA:
                     if not os.environ.get("NVIDIA_API_KEY"):
                         print("Set NVIDIA_API_KEY first.")
                         continue
                     agent.provider, agent.key = "nvidia", os.environ["NVIDIA_API_KEY"]
                 agent.model = name or agent.model
                 print(agent.model)
+                if not arg:
+                    for short, model in ALIASES.items():
+                        print(f"  {short:10} {model}")
             elif cmd == "/effort":
                 if arg in ("low", "medium", "high", "max"):
                     agent.effort = arg

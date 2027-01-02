@@ -6,6 +6,7 @@ from pathlib import Path
 
 import requests
 
+from .models import KIMI, NVIDIA_MODELS
 
 PROVIDERS = {
     "openrouter": {
@@ -22,9 +23,10 @@ PROVIDERS = {
                   "top_p": 0.95, "chat_template_kwargs": {"enable_thinking": True}},
     },
 }
-KIMI = "moonshotai/kimi-k3.1-pro"
-ALIASES = {"kimi": KIMI, "nemotron": PROVIDERS["nvidia"]["model"]}
-SECRETS = {p["key"] for p in PROVIDERS.values()} | {"GEMINI_API_KEY", "TAVILY_API_KEY", "GITHUB_TOKEN"}  # never passed to commands
+ALIASES = {"nemotron": PROVIDERS["nvidia"]["model"],
+           **{name: model for name, (_, model, _) in NVIDIA_MODELS.items()}}
+NVIDIA_EXTRA = {model: extra for _, model, extra in NVIDIA_MODELS.values()}
+SECRETS = {p["key"] for p in PROVIDERS.values()} | {"GEMINI_API_KEY", "TAVILY_API_KEY", "LANGSEARCH_API_KEY", "GITHUB_TOKEN"}  # never passed to commands
 IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
 ROOT = Path.cwd().resolve()
 # Outside the project, because chats may contain email or private files
@@ -120,8 +122,10 @@ class Agent:
         if self.provider != "openrouter":  # reasoning_details is OpenRouter-only
             messages = [{k: v for k, v in m.items() if k != "reasoning_details"} for m in messages]
         extra = config["extra"]
+        if self.provider == "nvidia":
+            extra = NVIDIA_EXTRA.get(self.model, extra)
         if self.model == KIMI:
-            extra = {"max_tokens": 16384, "seed": 0, "reasoning_effort": self.effort}
+            extra = {**NVIDIA_EXTRA[KIMI], "reasoning_effort": self.effort}
         else:  # only Kimi gets its earlier reasoning back
             messages = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
         body = {"model": self.model, "messages": messages, "stream": True, **extra}
@@ -372,7 +376,7 @@ class MCPClient:
     def start(self):
         server = Path(__file__).resolve().parent.parent / "tools" / "mcp_server.py"
         # The server needs these keys; commands run in Docker never receive them
-        env = {k: v for k, v in os.environ.items() if k not in SECRETS or k in ("GEMINI_API_KEY", "TAVILY_API_KEY", "GITHUB_TOKEN")}
+        env = {k: v for k, v in os.environ.items() if k not in SECRETS or k in ("GEMINI_API_KEY", "TAVILY_API_KEY", "LANGSEARCH_API_KEY", "GITHUB_TOKEN")}
         # Own process group, so Ctrl+C stops the reply without killing the server
         group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                  else {"start_new_session": True})

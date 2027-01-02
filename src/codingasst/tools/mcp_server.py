@@ -2,8 +2,10 @@
 """MCP server (stdio): run_command and curl, sandboxed in Docker, plus ssh.
 
 current_time and web_search run on your computer; neither reads project files.
-web_search uses Tavily (no key needed; TAVILY_API_KEY raises the limit) and falls
-back to DuckDuckGo Instant Answers.
+web_search uses Tavily (no key needed; TAVILY_API_KEY raises the limit). With
+LANGSEARCH_API_KEY, LangSearch is the backup (SEARCH_PROVIDER=langsearch tries it
+first). DuckDuckGo Instant Answers is the last resort. Tavily and LangSearch
+results are saved in ~/.config/coding-agent/search.db (AGENT_SEARCH_DB changes it).
 open_url reads public web pages from your computer; local addresses are refused.
 ask_ai sends a question to Gemini (GEMINI_API_KEY). AGENT_GEMINI_SEARCH=1 adds
 Google Search, which most free keys cannot use.
@@ -19,10 +21,12 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import closing
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 from datetime import datetime
@@ -274,27 +278,73 @@ def ask_ai(arguments):
     return f"{answer[:MAX_OUT]}\n\n{note}", False
 
 
+def save_search(provider, query, response=None, error=None):
+    """Keep what a search service returned. A database problem never breaks the search."""
+    path = Path(os.environ.get("AGENT_SEARCH_DB")
+                or Path.home() / ".config" / "coding-agent" / "search.db")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        with closing(sqlite3.connect(path, timeout=5)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY, "
+                       "created_at TEXT, provider TEXT, query TEXT, response TEXT, error TEXT)")
+            db.execute("INSERT INTO searches (created_at, provider, query, response, error) "
+                       "VALUES (?, ?, ?, ?, ?)",
+                       (datetime.now().astimezone().isoformat(timespec="seconds"),
+                        provider, query, response, error))
+    except (OSError, sqlite3.Error) as e:
+        print(f"Could not save the search: {e}", file=sys.stderr)
+
+
+def tavily(query):
+    key = os.environ.get("TAVILY_API_KEY")
+    headers = {"Authorization": f"Bearer {key}"} if key else {"X-Tavily-Access-Mode": "keyless"}
+    res = requests.post("https://api.tavily.com/search", headers=headers, timeout=30,
+                        json={"query": query, "max_results": 5, "search_depth": "basic"})
+    res.raise_for_status()
+    data = res.json()
+    return res.text, [(h.get("title"), h.get("url"), h.get("published_date"), h.get("content"))
+                      for h in data["results"]]
+
+
+def langsearch(query):
+    res = requests.post("https://api.langsearch.com/v1/web-search", timeout=30,
+                        headers={"Authorization": f"Bearer {os.environ['LANGSEARCH_API_KEY']}"},
+                        json={"query": query, "count": 5,
+                              "contents": {"text": {"maxCharacters": 1200}}})
+    res.raise_for_status()
+    data = res.json()
+    return res.text, [(h.get("name"), h.get("url"), h.get("datePublished"),
+                       h.get("text") or h.get("snippet"))
+                      for h in data["data"]["webPages"]["value"]]
+
+
 def web_search(arguments):
     """Return (text, is_error)."""
     query = arguments.get("query")
     if not isinstance(query, str) or not query.strip():
         raise ValueError("web_search needs a query")
-    key = os.environ.get("TAVILY_API_KEY")
-    headers = {"Authorization": f"Bearer {key}"} if key else {"X-Tavily-Access-Mode": "keyless"}
-    try:
-        res = requests.post("https://api.tavily.com/search", headers=headers, timeout=30,
-                            json={"query": query, "max_results": 5, "search_depth": "basic"})
-        res.raise_for_status()
-        hits = res.json()["results"]
+    services = [("tavily", tavily)]
+    if os.environ.get("LANGSEARCH_API_KEY"):
+        services.append(("langsearch", langsearch))
+        if os.environ.get("SEARCH_PROVIDER") == "langsearch":
+            services.reverse()
+    problems = []
+    for name, search in services:
+        try:
+            raw, hits = search(query)
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
+            save_search(name, query, error=str(e))
+            problems.append(f"{name}: {e}")
+            continue
+        save_search(name, query, response=raw)
         if hits:
             return "\n\n".join(
-                f"{h.get('title', '')}\n{h.get('url', '')}\n{h.get('published_date') or ''} "
-                f"{str(h.get('content', ''))[:1200]}" for h in hits), False
-        problem = "no results"
-    except (requests.RequestException, ValueError, KeyError) as e:
-        problem = str(e)
+                f"{title or ''}\n{url or ''}\n{date or ''} {str(text or '')[:1200]}"
+                for title, url, date, text in hits), False
+        problems.append(f"{name}: no results")
     text, failed = instant_answer(arguments)
-    return f"(Web search unavailable: {problem}. DuckDuckGo summary instead.)\n{text}", failed
+    return f"(Web search unavailable: {'; '.join(problems)}. DuckDuckGo summary instead.)\n{text}", failed
 
 
 def docker_args(name, command):

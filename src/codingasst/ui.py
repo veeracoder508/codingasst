@@ -35,7 +35,8 @@ ACCENT = BLUE
 HELP = """/help               show this
 /mode ask|auto|plan  ask before changes | auto-approve file edits | read only
 /provider [name]    switch between openrouter and nvidia
-/model [name]       change model: kimi, nemotron (both NVIDIA) or a full ID
+/model [name]       NVIDIA: kimi, glm, step, minimax, ultra, laguna, lightning,
+                    nemotron, or a full ID (no name: list them)
 /effort LEVEL       Kimi reasoning: low, medium, high or max
 /ssh [add|remove H] list or change the hosts the assistant may SSH into
 /ask QUESTION       quick answer straight from Gemini
