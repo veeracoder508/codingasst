@@ -47,7 +47,10 @@ HELP = """/help               show this
 /tokens             token usage
 /show file          view a file: Markdown rendered, code highlighted
 /raw                switch between formatted and plain replies
-/clear              start a new chat
+/clear              start a new chat (the old one stays saved)
+/chats              list saved chats for this folder
+/resume N           continue chat N
+/delete N           delete chat N for good
 /exit               quit
 !command            run a command yourself (on your computer, not sandboxed)
 @path               attach a file or image (image URLs work too)
@@ -234,7 +237,7 @@ COMMANDS = {
     "/provider": "openrouter or nvidia", "/effort": "Kimi reasoning effort", "/ask": "quick Gemini answer",
     "/ssh": "manage SSH hosts", "/think": "show or hide reasoning", "/init": "write project notes",
     "/compact": "summarize the chat", "/undo": "revert last file change", "/tokens": "token usage",
-    "/show": "view a file", "/raw": "plain or formatted replies", "/clear": "new chat", "/exit": "quit",
+    "/show": "view a file", "/raw": "plain or formatted replies", "/clear": "new chat", "/chats": "saved chats", "/resume": "continue a chat", "/delete": "delete a chat", "/exit": "quit",
 }
 
 

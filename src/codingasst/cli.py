@@ -9,7 +9,8 @@ import io
 
 import requests
 
-from .app.agent import (ALIASES, NVIDIA_EXTRA, PROVIDERS, SESSION, Agent, attach, shell)
+from . import chats
+from .app.agent import (ALIASES, NVIDIA_EXTRA, PROVIDERS, ROOT, SESSION, Agent, attach, shell)
 from .ui import (DIM, OFF, HELP, Console, Terminal, banner, make_prompt, preview, show, formatted)
 
 
@@ -58,8 +59,21 @@ def main():
         agent.mcp.stop()  # restarts with the new list on next use
 
     set_hosts(opts.ssh + [h for h in os.environ.get("AGENT_SSH_HOSTS", "").split(",") if h])
-    if opts.resume and SESSION.is_file():
-        agent.history = json.loads(SESSION.read_text(encoding="utf-8"))
+    owner, chat_id = f"terminal:{ROOT}", None  # chats are listed per project folder
+    if opts.resume:
+        last = chats.recent(owner, 1)
+        if last:
+            chat_id = last[0]["id"]
+            agent.history = chats.load(owner, chat_id)
+            ui.note(f"Continuing chat {chat_id}: {last[0]['title']}")
+        elif SESSION.is_file():  # a session saved before chats moved to the database
+            agent.history = json.loads(SESSION.read_text(encoding="utf-8"))
+
+    def store():
+        nonlocal chat_id
+        if agent.history:
+            chat_id = chat_id or chats.create(owner)
+            chats.save(owner, chat_id, agent.history)
 
     if not Console:
         ui.note("For highlighted code: pip install rich")
@@ -75,9 +89,7 @@ def main():
         used = agent.used_in + agent.used_out - before
         if agent.interactive:
             print(f"{DIM}  {time.monotonic() - started:.1f}s" + (f" · {used} tokens" if used else "") + OFF)
-        SESSION.parent.mkdir(parents=True, exist_ok=True)
-        SESSION.touch(mode=0o600)
-        SESSION.write_text(json.dumps(agent.history), encoding="utf-8")
+        store()
 
     if opts.prompt:
         agent.interactive = False
@@ -142,6 +154,7 @@ def main():
                      "Needs and Where (sandbox or user) lines.")
             elif cmd == "/compact":
                 agent.compact()
+                store()
             elif cmd == "/undo":
                 print(agent.undo())
             elif cmd == "/tokens":
@@ -152,8 +165,26 @@ def main():
                 ui.pretty = not ui.pretty and formatted()
                 print("Formatted" if ui.pretty else "Plain", "replies")
             elif cmd == "/clear":
-                agent.history = []
-                SESSION.unlink(missing_ok=True)
+                agent.history, chat_id = [], None  # the old chat stays saved
+            elif cmd == "/chats":
+                for c in chats.recent(owner):
+                    mark = "*" if c["id"] == chat_id else " "
+                    print(f"{mark}{c['id']:>4}  {c['updated'][:16].replace('T', ' ')}  {c['title']}")
+            elif cmd == "/resume" and arg.isdigit():
+                found = chats.load(owner, int(arg))
+                if found is None:
+                    print("No such chat. Try /chats")
+                else:
+                    agent.history, chat_id = found, int(arg)
+                    print(f"Continuing chat {arg} ({len(found)} messages)")
+            elif cmd == "/delete" and arg.isdigit():
+                if chats.delete(owner, int(arg)):
+                    if int(arg) == chat_id:
+                        agent.history, chat_id = [], None
+                    SESSION.unlink(missing_ok=True)
+                    print("Deleted")
+                else:
+                    print("No such chat. Try /chats")
             elif line.startswith("/"):
                 print("Unknown command. Try /help")
             elif line.startswith("!"):

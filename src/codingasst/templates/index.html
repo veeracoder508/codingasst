@@ -443,7 +443,10 @@
     .icon-btn { white-space: nowrap; }
     @media (max-width: 440px) { .brand span { display: none; } .icon-btn { padding: 8px 10px; } }
     #model-select { max-width: 210px; }
-    #model-select option { background: var(--surface); }
+    #model-select option, #chat-select option { background: var(--surface); }
+    #chat-select { max-width: 180px; }
+    .header-actions { flex-wrap: wrap; justify-content: flex-end; }
+    @media (max-width: 600px) { #chat-select { max-width: 110px; } }
     @media (max-width: 600px) { #model-select { max-width: 96px; } header .icon-btn { padding: 8px; font-size: 12px; } }
   </style>
 </head>
@@ -454,10 +457,12 @@
       <span>Reasoning Chat</span>
     </div>
     <div class="header-actions">
+      <select id="chat-select" class="icon-btn" aria-label="Saved chats"></select>
       <select id="model-select" class="icon-btn" aria-label="Model"></select>
       <button id="theme-btn" class="icon-btn" type="button">Dark mode</button>
       <button id="export-btn" class="icon-btn" type="button">Download</button>
       <button id="reset-btn" class="icon-btn" type="button">New chat</button>
+      <button id="delete-btn" class="icon-btn" type="button" disabled>Delete</button>
     </div>
   </header>
 
@@ -807,6 +812,7 @@
         abortController = null;
         setStreamingState(false);
         input.focus();
+        setTimeout(() => loadChats().catch(() => {}), 300); // after the server has saved
       }
     }
 
@@ -828,8 +834,26 @@
       parent.appendChild(button);
     }
 
-    // Restore the chat after a page reload
-    fetch("/history").then((res) => res.json()).then((messages) => {
+    // Saved chats: list, open, delete. The current one is restored after a reload.
+    const chatSelect = document.getElementById("chat-select");
+    const deleteBtn = document.getElementById("delete-btn");
+
+    async function loadChats() {
+      const { current, chats } = await (await fetch("/chats")).json();
+      chatSelect.replaceChildren(new Option("New chat", ""));
+      for (const c of chats) chatSelect.add(new Option(c.title, c.id));
+      chatSelect.value = chats.some((c) => c.id === current) ? current : "";
+      deleteBtn.disabled = !chatSelect.value;
+    }
+
+    function clearScreen() {
+      chatBox.querySelectorAll(".message-row, .assistant-row").forEach((el) => el.remove());
+      if (welcomeScreen) welcomeScreen.style.display = "block";
+    }
+
+    async function showHistory() {
+      const messages = await (await fetch("/history")).json();
+      clearScreen();
       for (const m of messages) {
         if (m.role === "user") { addUserMessage(m.content); continue; }
         const { avatar, content, reply } = createAssistantMessage();
@@ -838,7 +862,8 @@
         addCopyButton(reply, m.content);
       }
       scrollToBottom(true);
-    }).catch(() => {});
+    }
+    showHistory().then(loadChats).catch(() => {});
 
     // Input auto-resize and keyboard shortcuts
     input.addEventListener("input", () => {
@@ -888,22 +913,29 @@
       URL.revokeObjectURL(link.href);
     });
 
-    // New chat / reset
+    // New chat, switch chat, delete chat
+    async function switchTo(url) {
+      if (abortController) abortController.abort();
+      if (url) await fetch(url, { method: "POST" });
+      await showHistory();
+      await loadChats();
+    }
+    resetBtn.addEventListener("click", () => switchTo("/reset"));
+    chatSelect.addEventListener("change", () =>
+      switchTo(chatSelect.value ? `/chats/${chatSelect.value}/open` : "/reset"));
+
     let confirmTimer;
-    resetBtn.addEventListener("click", async () => {
-      // Ask for a second click before clearing an existing chat
-      if (!confirmTimer && chatBox.querySelector(".message-row")) {
-        resetBtn.textContent = "Clear chat?";
-        confirmTimer = setTimeout(() => { resetBtn.textContent = "New chat"; confirmTimer = null; }, 3000);
+    deleteBtn.addEventListener("click", async () => {
+      // Ask for a second click before deleting for good
+      if (!confirmTimer) {
+        deleteBtn.textContent = "Confirm?";
+        confirmTimer = setTimeout(() => { deleteBtn.textContent = "Delete"; confirmTimer = null; }, 3000);
         return;
       }
       clearTimeout(confirmTimer);
       confirmTimer = null;
-      resetBtn.textContent = "New chat";
-      if (abortController) abortController.abort();
-      await fetch("/reset", { method: "POST" });
-      chatBox.querySelectorAll(".message-row, .assistant-row").forEach((el) => el.remove());
-      if (welcomeScreen) welcomeScreen.style.display = "block";
+      deleteBtn.textContent = "Delete";
+      await switchTo(`/chats/${chatSelect.value}/delete`);
     });
 
     // Light / Dark theme, remembered between visits

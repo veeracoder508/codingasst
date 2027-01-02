@@ -1,22 +1,42 @@
 import json
 import os
 import secrets
+import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import requests
 from flask import Flask, Response, jsonify, render_template, request, session, stream_with_context
 
 try:
+    from .. import chats
     from . import web_tools
     from .models import KIMI, NVIDIA_MODELS
 except ImportError:  # run directly: python app/__main__.py
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
+    import chats
     import web_tools
     from models import KIMI, NVIDIA_MODELS
 
 app = Flask(__name__, template_folder="../templates")
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+
+
+def secret_key():
+    """Keep one key, so browsers still own their chats after a restart."""
+    if os.environ.get("SECRET_KEY"):
+        return os.environ["SECRET_KEY"]
+    path = chats.PATH.with_name("web_secret")
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        path.write_text(secrets.token_hex(32))
+    return path.read_text()
+
+
+app.secret_key = secret_key()
+app.config.update(PERMANENT_SESSION_LIFETIME=timedelta(days=365), SESSION_COOKIE_SAMESITE="Lax")
 
 NEMOTRON = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
 PROVIDERS = {
@@ -49,13 +69,14 @@ def default_choice():
     return next((c for c in MODELS if api_key(c)), "openrouter")
 
 
-# One in-memory history per browser. It is lost when the server restarts.
-histories = {}
+def owner():
+    """Each browser sees only its own chats."""
+    session.permanent = True
+    return "web:" + session.setdefault("sid", uuid.uuid4().hex)
 
 
 def get_history():
-    sid = session.setdefault("sid", uuid.uuid4().hex)
-    return histories.setdefault(sid, [])
+    return chats.load(owner(), session.get("chat")) or []
 
 
 def clean_history(history, choice):
@@ -139,7 +160,11 @@ def chat():
     if not key:
         return jsonify({"error": f"{key_name} is not set on the server"}), 500
 
-    history = get_history()
+    me, chat_id = owner(), session.get("chat")
+    history = chats.load(me, chat_id)
+    if history is None:  # first message of a new chat
+        history, chat_id = [], chats.create(me)
+        session["chat"] = chat_id
     user_msg = {"role": "user", "content": message.strip()}
 
     def generate():
@@ -222,7 +247,7 @@ def chat():
                     reply["reasoning_details"] = details
                 if complete and thoughts and model == KIMI:
                     reply["reasoning_content"] = "".join(thoughts)
-                history.extend([user_msg, reply])
+                chats.append(me, chat_id, [user_msg, reply])
 
     return Response(stream_with_context(generate()), content_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -230,9 +255,31 @@ def chat():
 
 @app.route("/reset", methods=["POST"])
 def reset():
-    histories.pop(session.get("sid"), None)
-    return jsonify({"status": "cleared"})
+    session.pop("chat", None)  # the old chat stays saved
+    return jsonify({"status": "new"})
+
+
+@app.route("/chats")
+def chat_list():
+    return jsonify({"current": session.get("chat"), "chats": chats.recent(owner(), 50)})
+
+
+@app.route("/chats/<int:chat_id>/open", methods=["POST"])
+def open_chat(chat_id):
+    if chats.load(owner(), chat_id) is None:
+        return jsonify({"error": "No such chat"}), 404
+    session["chat"] = chat_id
+    return jsonify({"status": "opened"})
+
+
+@app.route("/chats/<int:chat_id>/delete", methods=["POST"])
+def delete_chat(chat_id):
+    if not chats.delete(owner(), chat_id):
+        return jsonify({"error": "No such chat"}), 404
+    if session.get("chat") == chat_id:
+        session.pop("chat")
+    return jsonify({"status": "deleted"})
 
 
 if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", threaded=True, host='0.0.0.0')
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", threaded=True, host='0.0.0.0', port=5001)
